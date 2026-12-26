@@ -2930,6 +2930,154 @@ mod tests {
     }
 
     #[test]
+    fn media_source_type_support() {
+        let mut e = load_rendered("<video></video>", "browser_mse_types.html", 80, 80);
+        assert_eq!(
+            e.console_eval(
+                r#"[
+            'video/mp4','video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.64002A"',
+            'video','video/webm','video/mp4; codecs="av01.0.05M.08"',
+            'video/mp4; codecs="avc1.640033"', 'video/mp4; codecs="avc1.420000"',
+            'video/mp4; codecs="avc1.42001e,mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"'
+        ].map(t=>+MediaSource.isTypeSupported(t)).join('')"#
+            ),
+            "1110000000"
+        );
+    }
+
+    #[test]
+    fn media_source_abort_and_detach_cancel_pending_appends() {
+        let mut e = load_rendered(
+            r#"<video></video><script>
+            var v=document.querySelector('video'),m=new MediaSource(),events=[],b;
+            v.setAttribute("src",URL.createObjectURL(m));
+            m.onsourceopen=()=>{
+                b=m.addSourceBuffer("video/mp4");
+                for(const event of ["abort","error","update","updateend"])
+                    b.addEventListener(event,()=>events.push(event));
+                b.appendBuffer(new Uint8Array(8));
+                try { b.appendBuffer(new Uint8Array(8)); } catch(e){ events.push(e.name); }
+                b.abort();
+            };
+        </script>"#,
+            "browser_mse_abort.html",
+            80,
+            80,
+        );
+        for _ in 0..6 {
+            e.tick();
+        }
+        assert_eq!(
+            e.console_eval("events.join()"),
+            "InvalidStateError,abort,updateend"
+        );
+        assert_eq!(e.console_eval("m.removeSourceBuffer(b); try { b.appendBuffer(new Uint8Array(1)); } catch(e){ e.name }"),"InvalidStateError");
+        assert_eq!(e.console_eval("m.sourceBuffers.length"), "0");
+        assert_eq!(e.console_eval("v.src='';m.readyState"), "closed");
+    }
+
+    #[test]
+    fn media_source_streams_fragments_before_end_of_stream() {
+        // Remuxed red-blue.mp4 using -c copy -movflags empty_moov+default_base_moof+frag_every_frame.
+        let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let fragments: Vec<_> = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, b)| *b == b"moof")
+            .map(|(i, _)| i - 4)
+            .collect();
+        let mut e = load_rendered(
+            &format!(
+                r#"<body style="margin:0"><video style="display:block" width="32" height="32"></video>
+        <script>
+        var v=document.querySelector('video'), m=new MediaSource(), log=[], b;
+        var data=new Uint8Array({bytes:?}), url=URL.createObjectURL(m);
+        v.src=url;
+        var playback=[];
+        for(const event of ['timeupdate','waiting','playing','ended'])
+            v.addEventListener(event,()=>playback.push(event));
+        m.addEventListener('sourceopen',()=>{{
+            log.push('open');
+            URL.revokeObjectURL(url);
+            b=m.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            b.onerror=()=>log.push('error');
+            b.onupdateend=()=>log.push('end');
+            b.appendBuffer(data.subarray(0,{init}));
+            log.push(b.updating);
+            v.play();
+        }});
+        </script>"#,
+                init = fragments[0]
+            ),
+            "browser_mse_fragments.html",
+            80,
+            80,
+        );
+        let pump = |e: &mut Engine| {
+            for _ in 0..6 {
+                e.tick();
+                e.render();
+            }
+        };
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("log.join()"),
+            "open,true,end",
+            "{:?}",
+            e.console_lines()
+        );
+        assert_eq!(
+            e.console_eval("v.videoWidth + ',' + b.buffered.length"),
+            "16,0"
+        );
+        e.console_eval(&format!(
+            "b.appendBuffer(data.subarray({},{}))",
+            fragments[0], fragments[1]
+        ));
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("var firstRange = b.buffered; firstRange.end(0)"),
+            "1"
+        );
+        assert!(px_at(&e, 15, 15).0 > 245);
+        let now = Instant::now();
+        e.advance_videos(now + std::time::Duration::from_secs(3));
+        e.tick();
+        assert_eq!(e.console_eval("v.currentTime"), "1");
+        assert_eq!(
+            e.console_eval("playback.slice(-2).join()"),
+            "timeupdate,waiting"
+        );
+        e.console_eval(&format!(
+            "b.appendBuffer(data.slice({}).buffer)",
+            fragments[1]
+        ));
+        pump(&mut e);
+        e.advance_videos(now + std::time::Duration::from_millis(3200));
+        e.render();
+        assert_eq!(
+            e.console_eval("v.buffered.end(0) + ',' + m.readyState"),
+            "2,open"
+        );
+        assert!(px_at(&e, 15, 15).2 > 245);
+        assert_eq!(
+            e.console_eval("firstRange.end(0) === 1 && v.buffered.start === TimeRanges.prototype.start && b.buffered.end(0) === 2"),
+            "true"
+        );
+        assert_eq!(e.console_eval("m.endOfStream(); m.readyState"), "ended");
+        e.advance_videos(now + std::time::Duration::from_secs(6));
+        e.tick();
+        assert_eq!(
+            e.console_eval("[playback.slice(-1),v.ended,v.paused,v.duration].join()"),
+            "ended,true,true,2"
+        );
+        assert_eq!(
+            e.console_eval("v.removeAttribute('src'); m.readyState"),
+            "closed"
+        );
+    }
+
+    #[test]
     fn video_mp4_capability_and_timed_frames() {
         // Two 16x16 solid frames (red, blue), one second each, AVC baseline, no audio.
         let mut src = "data:video/mp4;base64,".to_owned();
