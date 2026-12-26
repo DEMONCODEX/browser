@@ -240,8 +240,13 @@ pub(crate) fn edges_str(e: Edges) -> String {
 
 pub(crate) fn track_str(t: TrackSize) -> String {
     match t {
+        TrackSize::MinContent => "min-content".into(),
+        TrackSize::AutoCapped(v) => format!("minmax(auto, {})", px(v)),
+        TrackSize::FixedRange(min, max) => format!("minmax({}, {})", px(min), px(max)),
+        TrackSize::Capped(v) => format!("minmax(0px, {})", px(v)),
         TrackSize::Px(v) => px(v),
         TrackSize::Fr(v) => format!("{}fr", num(v)),
+        TrackSize::MinFr(min, v) => format!("minmax({}, {}fr)", px(min), num(v)),
         TrackSize::Pct(p) => format!("{}%", num(p)),
         TrackSize::Auto => "auto".to_string(),
         TrackSize::AutoRepeatFill(v) => format!("repeat(auto-fill, {})", px(v)),

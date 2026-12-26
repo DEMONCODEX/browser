@@ -528,6 +528,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+mod issuers;
+
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
 /// concurrent fetches to the same origin (e.g. a 200+ module graph) reuse connections instead
 /// of each doing its own DNS lookup + handshake — which previously overwhelmed flaky resolvers
@@ -547,7 +549,7 @@ fn agent() -> &'static ureq::Agent {
         //    `.https` WPT tests load over TLS against `wpt serve`'s self-signed cert without needing
         //    the checkout's CA path (matches the `acceptInsecureCerts` capability it advertises).
         //  - `WPT_CA_FILE`: trust a specific extra CA (the WPT `tools/certs/cacert.pem`).
-        if let Some(cfg) = wpt_tls_config() {
+        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
             builder = builder.tls_config(std::sync::Arc::new(cfg));
         }
         builder.build()
@@ -565,14 +567,14 @@ fn agent_no_redirect() -> &'static ureq::Agent {
             .timeout_read(std::time::Duration::from_secs(15))
             .max_idle_connections_per_host(16)
             .redirects(0);
-        if let Some(cfg) = wpt_tls_config() {
+        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
             builder = builder.tls_config(std::sync::Arc::new(cfg));
         }
         builder.build()
     })
 }
 
-/// A test-only rustls client config, or `None` to leave the agent on its default trust store.
+/// A test-only rustls client config, or `None` to use normal browser verification.
 /// `WPT_INSECURE_TLS=1` disables certificate verification entirely; otherwise `WPT_CA_FILE` adds an
 /// extra trusted CA on top of the usual webpki roots. A missing/unparseable `WPT_CA_FILE` degrades
 /// gracefully to `None`.
@@ -664,11 +666,6 @@ mod insecure {
     }
 }
 
-/// A mainstream desktop-Safari User-Agent so sites serve us their normal content.
-const BROWSER_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
-     (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
-
 /// Maximum response body we will buffer. Deliberately well above 4 GiB: a tab is just heap
 /// in our single 64-bit process (we don't cap tabs at 4 GiB the way Chrome's V8-isolate /
 /// pointer-compression model effectively does), so the only ceiling is the machine's
@@ -715,7 +712,7 @@ pub struct Fixup {
 }
 
 /// Turn user-typed address-bar text into a URL, the way a browser's "URL fixup" does — shared by
-/// every shell (Swift app, WebDriver, …) so address handling is identical across platforms:
+/// every shell (desktop app, WebDriver, …) so address handling is identical across platforms:
 ///   * schemeless input ("example.com", "localhost:8080/x") becomes `https://…`, recorded in
 ///     `https_defaulted` so the caller can fall back to http on a *connection* failure;
 ///   * input that already carries a scheme passes through untouched — including the authority-less
@@ -953,10 +950,55 @@ pub struct NetEntry {
     pub method: String,
     pub url: String,
     pub status: u16, // 0 = transport failure / no response
+    /// Stable diagnostic category only. Raw transport errors can contain request details.
+    pub error: Option<&'static str>,
     pub ok: bool,
     pub duration_ms: u64,
     pub size: usize,
     pub content_type: String,
+}
+
+/// A request emits a pending row and a completion with the same ID.
+pub struct NetworkRequest {
+    pub id: u64,
+    pub pending: bool,
+    pub entry: NetEntry,
+    pub started: std::time::Instant,
+    pub final_url: String,
+    pub response_headers: Vec<(String, String)>,
+    /// Prefix of the decoded stream, never re-fetched for inspection.
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+pub struct NetworkObserver(Option<std::sync::Arc<dyn Fn(NetworkRequest) + Send + Sync>>);
+
+thread_local! {
+    static OBSERVER: std::cell::RefCell<NetworkObserver> = const { std::cell::RefCell::new(NetworkObserver(None)) };
+}
+
+/// Restore the previous observer on this thread, including during unwinding.
+#[must_use]
+pub struct NetworkScope(NetworkObserver, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for NetworkScope {
+    fn drop(&mut self) {
+        OBSERVER.set(std::mem::take(&mut self.0));
+    }
+}
+
+impl NetworkObserver {
+    pub fn new(callback: impl Fn(NetworkRequest) + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(callback)))
+    }
+
+    pub fn current() -> Self {
+        OBSERVER.with_borrow(Clone::clone)
+    }
+
+    pub fn enter(&self) -> NetworkScope {
+        NetworkScope(OBSERVER.replace(self.clone()), std::marker::PhantomData)
+    }
 }
 
 /// Global network activity log. Shared across the process (the engine clears it per navigation).
@@ -1021,6 +1063,17 @@ impl Default for RequestOpts {
     }
 }
 
+// The URL-only disk cache synthesizes 200 and drops response headers. Fetch/XHR
+// need actual statuses and headers (including CORS), even for a simple GET.
+// Bypass both reads and writes for requests with different semantics.
+fn can_use_body_cache(method: &str, headers: &[(String, String)], opts: RequestOpts) -> bool {
+    method == "GET"
+        && headers.is_empty()
+        && !opts.allow_error_status
+        && opts.follow_redirects
+        && opts.credentials
+}
+
 /// Like [`request`] but with explicit [`RequestOpts`]. Backs the `fetch()`/XHR request fetcher.
 pub fn request_ext(
     method: &str,
@@ -1030,9 +1083,18 @@ pub fn request_ext(
     opts: RequestOpts,
 ) -> Result<Response, String> {
     let mut buf = Vec::new();
-    let meta = request_streaming_core(method, url, body, headers, true, opts, &mut |chunk| {
-        buf.extend_from_slice(chunk);
-    })?;
+    let meta = request_streaming_core(
+        method,
+        url,
+        body,
+        headers,
+        RequestKind::Resource,
+        opts,
+        &mut |chunk| {
+            buf.extend_from_slice(chunk);
+        },
+    )
+    .map_err(|err| err.message)?;
     Ok(Response {
         status: meta.status,
         status_text: meta.status_text,
@@ -1067,58 +1129,202 @@ pub fn request(
 /// called with each block of bytes as it is read from the socket (do not buffer the whole body
 /// first). Returns the response metadata once the body is fully read, or Err on failure.
 pub fn fetch_streaming(url: &str, on_chunk: &mut dyn FnMut(&[u8])) -> Result<ResponseMeta, String> {
+    request_streaming_core(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::Resource,
+        RequestOpts::default(),
+        on_chunk,
+    )
+    .map_err(|err| err.message)
+}
+
+/// Stream a navigation while retaining the status and safe diagnostic category.
+pub fn fetch_navigation(
+    url: &str,
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<ResponseMeta, RequestFailure> {
     // GET-only streaming: no request body or custom headers. Records the network log exactly once.
     request_streaming_core(
         "GET",
         url,
         None,
         &[],
-        true,
+        RequestKind::Navigation,
         RequestOpts::default(),
         on_chunk,
     )
 }
 
-/// The single shared request path. Builds + sends the request (with the retry loop), then streams
-/// the response body chunk-by-chunk through `on_chunk` (without buffering the whole body here).
-/// When `log` is true, records exactly one network-log entry for this logical request. Returns the
-/// response metadata, with `final_url` always set to the requested `url`.
+#[derive(Clone, Copy, PartialEq)]
+enum RequestKind {
+    Resource,
+    Bounded(usize),
+    Navigation,
+}
+
+/// Read a small HTTP resource, stopping at the first byte over budget.
+/// Never cache a partial response or materialize an unbounded cache hit.
+pub fn fetch_bounded_http(url: &str, limit: usize) -> Option<Vec<u8>> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    request_streaming_core(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::Bounded(limit),
+        RequestOpts::default(),
+        &mut |chunk| bytes.extend_from_slice(chunk),
+    )
+    .ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+/// Stream the response and record one network log entry per logical request.
 fn request_streaming_core(
     method: &str,
     url: &str,
     body: Option<&[u8]>,
     headers: &[(String, String)],
-    log: bool,
+    kind: RequestKind,
     opts: RequestOpts,
     on_chunk: &mut dyn FnMut(&[u8]),
-) -> Result<ResponseMeta, String> {
+) -> Result<ResponseMeta, RequestFailure> {
     let start = std::time::Instant::now();
+    let observer = NetworkObserver::current().0.map(|notify| {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        notify(NetworkRequest {
+            id,
+            pending: true,
+            started: start,
+            entry: NetEntry {
+                method: method.to_ascii_uppercase(),
+                url: url.to_owned(),
+                status: 0,
+                error: None,
+                ok: false,
+                duration_ms: 0,
+                size: 0,
+                content_type: String::new(),
+            },
+            final_url: String::new(),
+            response_headers: Vec::new(),
+            body: Vec::new(),
+        });
+        (id, notify)
+    });
     // Count the total bytes streamed (sum of chunk lengths) for the network log.
     let mut total: usize = 0;
-    let result = request_streaming_inner(method, url, body, headers, opts, &mut |chunk| {
-        total += chunk.len();
-        on_chunk(chunk);
-    });
-    if log {
-        let (status, ok, ct) = match &result {
-            Ok(m) => (
-                m.status,
-                (200..300).contains(&m.status),
-                m.content_type.clone(),
-            ),
-            Err(_) => (0u16, false, String::new()),
-        };
-        record_net(NetEntry {
-            method: method.to_ascii_uppercase(),
-            url: url.to_string(),
-            status,
-            ok,
-            duration_ms: start.elapsed().as_millis() as u64,
-            size: total,
-            content_type: ct,
+    let mut preview = Vec::new();
+    let mut result =
+        request_streaming_inner(method, url, body, headers, kind, opts, &mut |chunk| {
+            total += chunk.len();
+            if observer.is_some() {
+                const LIMIT: usize = 16 * 1024;
+                let take = chunk.len().min(LIMIT - preview.len());
+                preview.extend_from_slice(&chunk[..take]);
+            }
+            on_chunk(chunk);
+        });
+    // Keep the local error page for a denial with no document to render.
+    if kind == RequestKind::Navigation && total == 0 {
+        if let Ok(meta) = &result {
+            if meta.status >= 400 {
+                result = Err(RequestFailure {
+                    status: meta.status,
+                    category: "http",
+                    message: format!("HTTP error status {} for {url}", meta.status),
+                });
+            }
+        }
+    }
+    let (status, ok, ct) = match &result {
+        Ok(m) => (
+            m.status,
+            (200..300).contains(&m.status),
+            m.content_type.clone(),
+        ),
+        Err(err) => (err.status, false, String::new()),
+    };
+    let entry = NetEntry {
+        method: method.to_ascii_uppercase(),
+        url: url.to_string(),
+        status,
+        error: result.as_ref().err().map(|err| err.category),
+        ok,
+        duration_ms: start.elapsed().as_millis() as u64,
+        size: total,
+        content_type: ct,
+    };
+    if let Some((id, observer)) = observer {
+        let meta = result.as_ref().ok();
+        observer(NetworkRequest {
+            id,
+            pending: false,
+            body: preview,
+            entry: entry.clone(),
+            started: start,
+            final_url: meta.map(|m| m.final_url.clone()).unwrap_or_default(),
+            response_headers: meta
+                .into_iter()
+                .flat_map(|m| &m.headers)
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+                .take(64)
+                .map(|(name, value)| (name.clone(), value.chars().take(1024).collect()))
+                .collect(),
         });
     }
+    record_net(entry);
     result
+}
+
+#[derive(Debug)]
+pub struct RequestFailure {
+    pub status: u16,
+    pub category: &'static str,
+    message: String,
+}
+
+impl RequestFailure {
+    pub fn is_connection_error(&self) -> bool {
+        // A server that presented an invalid certificate is reachable. Do not
+        // fall back to cleartext HTTP when the user omitted the scheme.
+        self.category != "certificate" && is_connection_error(&self.message)
+    }
+}
+
+fn transport_category(
+    kind: ureq::ErrorKind,
+    cause: Option<&(dyn std::error::Error + 'static)>,
+) -> &'static str {
+    // ureq exposes rustls handshake failures as a transport error whose
+    // source is an io::Error. Inspect the payload, never the URL or message.
+    let tls = cause.and_then(|error| {
+        error
+            .downcast_ref::<std::io::Error>()?
+            .get_ref()?
+            .downcast_ref::<rustls::Error>()
+    });
+    if matches!(tls, Some(rustls::Error::InvalidCertificate(_))) {
+        return "certificate";
+    }
+    use ureq::ErrorKind::*;
+    match kind {
+        Dns => "dns",
+        InvalidUrl | UnknownScheme => "url",
+        ConnectionFailed => "connection",
+        TooManyRedirects => "redirect",
+        BadStatus | BadHeader => "protocol",
+        InvalidProxyUrl | ProxyConnect | ProxyUnauthorized => "proxy",
+        Io => "io",
+        _ => "transport",
+    }
 }
 
 /// Inner request implementation: handles `file://`, the disk cache, and the network send/retry
@@ -1129,9 +1335,10 @@ fn request_streaming_inner(
     url: &str,
     body: Option<&[u8]>,
     headers: &[(String, String)],
+    kind: RequestKind,
     opts: RequestOpts,
     on_chunk: &mut dyn FnMut(&[u8]),
-) -> Result<ResponseMeta, String> {
+) -> Result<ResponseMeta, RequestFailure> {
     let method_uc = method.to_ascii_uppercase();
 
     // HSTS: force https for any http URL whose host is pinned (documents AND subresources), so a
@@ -1158,7 +1365,11 @@ fn request_streaming_inner(
     if let Some(path) = url.strip_prefix("file://") {
         // file:// is a local read; method/body/headers don't apply. A local read isn't
         // meaningfully chunked, so deliver the whole content in a single `on_chunk` call.
-        let resp = fetch_file(path, url)?;
+        let resp = fetch_file(path, url).map_err(|message| RequestFailure {
+            status: 0,
+            category: "file",
+            message,
+        })?;
         on_chunk(&resp.body);
         return Ok(ResponseMeta {
             status: resp.status,
@@ -1170,11 +1381,13 @@ fn request_streaming_inner(
         });
     }
 
-    let is_get = method_uc == "GET";
-
-    // On-disk cache (per-user OS cache dir by default; see `cache_dir`): serve a previously-cached
-    // body so repeated loads don't re-hit the network. GET only (keyed by URL); non-GET bypasses it.
-    let cache = if is_get { cache_path(url) } else { None };
+    let cache = if !matches!(kind, RequestKind::Bounded(_))
+        && can_use_body_cache(&method_uc, headers, opts)
+    {
+        cache_path(url)
+    } else {
+        None
+    };
     if let Some(p) = &cache {
         if let Ok(bytes) = std::fs::read(p) {
             // Cache hit. New-format entries carry the post-redirect final URL and content-type in a
@@ -1211,12 +1424,9 @@ fn request_streaming_inner(
     };
     let has_cookie_header = !cookie_header.is_empty();
 
-    // Present a mainstream browser User-Agent. Many sites (Google, etc.) serve a stripped
-    // or blocked page to unknown clients like ureq's default UA, so we look like a browser.
-    //
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
-    //   * A non-2xx STATUS (403/429/5xx) comes back fast, so retrying with backoff is cheap and
-    //     worthwhile — CDNs use 403/429 for bot/rate limiting and a 200+ module burst trips it.
+    //   * Retry rate limits (429) and server failures (5xx) with backoff. A 403
+    //     denies access, so surface it without repeating the same request.
     //   * A TRANSPORT error that is a stall hits the full read timeout first; retrying it 4×
     //     would block a single dead sub-resource (image/script) for ~a minute and freeze the
     //     page load. So transport errors get ONE quick retry (catches a transient reset) and a
@@ -1238,7 +1448,7 @@ fn request_streaming_inner(
             // hang the engine. Kept modest so a dead sub-resource fails fast.
             .timeout(std::time::Duration::from_secs(8));
         if !has("User-Agent") {
-            req = req.set("User-Agent", BROWSER_USER_AGENT);
+            req = req.set("User-Agent", browser_identity::user_agent());
         }
         if !has("Accept") {
             req = req.set(
@@ -1273,15 +1483,30 @@ fn request_streaming_inner(
             // verbatim, no status-based retry. Other callers keep the historical Err mapping (with a
             // backoff retry for rate-limit/server statuses).
             Err(ureq::Error::Status(code, resp)) => {
-                if opts.allow_error_status {
+                // HTML error documents belong to the responding site. Allow
+                // navigation to display them without retrying or treating the
+                // same response as a successful subresource.
+                let error_document = kind == RequestKind::Navigation
+                    && resp.header("Content-Type").is_some_and(|ct| {
+                        ct.split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("text/html")
+                    });
+                if opts.allow_error_status || error_document {
                     break resp;
                 }
-                if (code == 403 || code == 429 || code >= 500) && attempt < 3 {
+                if (code == 429 || code >= 500) && attempt < 3 {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt));
                     continue;
                 }
-                return Err(format!("HTTP error status {code} for {url}"));
+                return Err(RequestFailure {
+                    status: code,
+                    category: "http",
+                    message: format!("HTTP error status {code} for {url}"),
+                });
             }
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
@@ -1291,7 +1516,11 @@ fn request_streaming_inner(
                     std::thread::sleep(backoff(attempt));
                     continue;
                 }
-                return Err(format!("request failed: {e}"));
+                return Err(RequestFailure {
+                    status: 0,
+                    category: transport_category(e.kind(), std::error::Error::source(&e)),
+                    message: format!("request failed: {e}"),
+                });
             }
         }
     };
@@ -1377,7 +1606,11 @@ fn request_streaming_inner(
     // disk cache can still be populated after a successful read.
     let want_cache = status == 200 && cache.is_some();
     let mut cache_buf: Vec<u8> = Vec::new();
-    let mut reader = resp.into_reader().take(MAX_BODY_BYTES);
+    let cap = match kind {
+        RequestKind::Bounded(n) => (n as u64).saturating_add(1).min(MAX_BODY_BYTES),
+        _ => MAX_BODY_BYTES,
+    };
+    let mut reader = resp.into_reader().take(cap);
     let mut buf = [0u8; 32 * 1024];
     loop {
         let n = match reader.read(&mut buf) {
@@ -1392,7 +1625,13 @@ fn request_streaming_inner(
             {
                 break;
             }
-            Err(e) => return Err(format!("failed to read body: {e}")),
+            Err(e) => {
+                return Err(RequestFailure {
+                    status,
+                    category: "body",
+                    message: format!("failed to read body: {e}"),
+                })
+            }
         };
         if n == 0 {
             break;
@@ -1488,6 +1727,7 @@ fn cache_path(url: &str) -> Option<std::path::PathBuf> {
     // produces fresh filenames — older body-only entries are simply never looked up again, rather
     // than read and misinterpreted (which would resurrect the requested-URL-as-final_url bug).
     CACHE_MAGIC.hash(&mut h);
+    browser_identity::user_agent().hash(&mut h);
     url.hash(&mut h);
     Some(dir.join(format!("{:016x}", h.finish())))
 }
@@ -1737,7 +1977,13 @@ fn ws_connect(
     let _ = stream.set_write_timeout(Some(WS_CONNECT_TIMEOUT));
 
     // tungstenite upgrades to TLS itself for `wss://` (rustls + webpki roots).
-    match tungstenite::client_tls(url, stream) {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    request.headers_mut().insert(
+        tungstenite::http::header::USER_AGENT,
+        tungstenite::http::HeaderValue::from_static(browser_identity::user_agent()),
+    );
+    match tungstenite::client_tls(request, stream) {
         Ok((socket, _resp)) => Ok(socket),
         Err(e) => Err(format!("WebSocket handshake failed: {e}")),
     }
@@ -2056,6 +2302,188 @@ mod tests {
     }
 
     #[test]
+    fn certificate_rejection_prevents_http_fallback() {
+        let cause = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        let failure = RequestFailure {
+            status: 0,
+            category: transport_category(ureq::ErrorKind::ConnectionFailed, Some(&cause)),
+            message: format!("request failed: {cause}"),
+        };
+        assert_eq!(failure.category, "certificate");
+        assert!(!failure.is_connection_error());
+
+        let plain = std::io::Error::other("invalid peer certificate: UnknownIssuer");
+        assert_eq!(
+            transport_category(ureq::ErrorKind::ConnectionFailed, Some(&plain)),
+            "connection"
+        );
+    }
+
+    #[test]
+    fn network_log_distinguishes_dns_and_other_failures() {
+        assert_eq!(transport_category(ureq::ErrorKind::Dns, None), "dns");
+        assert_eq!(
+            transport_category(ureq::ErrorKind::ConnectionFailed, None),
+            "connection"
+        );
+        let url = format!(
+            "file:///missing-browser-log-test-{}/absent.css",
+            std::process::id()
+        );
+        assert!(fetch(&url).is_err());
+        let row = network_log().into_iter().find(|e| e.url == url).unwrap();
+        assert_eq!(row.error, Some("file"));
+        assert_eq!(row.status, 0);
+        assert!(!row.ok);
+    }
+
+    #[test]
+    fn inspector_limits_the_preview_without_truncating_the_response() {
+        let path = std::env::temp_dir().join(format!("body-preview-{}.txt", std::process::id()));
+        let body = vec![b'a'; 64 * 1024];
+        std::fs::write(&path, &body).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _scope = NetworkObserver::new(move |request| tx.send(request).unwrap()).enter();
+        let response = fetch(&format!("file://{}", path.display())).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(response.body, body);
+        let start = rx.try_recv().unwrap();
+        let end = rx.try_recv().unwrap();
+        assert!(start.pending && start.body.is_empty());
+        assert_eq!(start.id, end.id);
+        assert_eq!(end.entry.size, body.len());
+        assert_eq!(end.body, body[..16 * 1024]);
+    }
+
+    #[test]
+    fn bounded_fetch_rejects_oversize_and_does_not_cache_a_prefix() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nclip",
+                    )
+                    .unwrap();
+            }
+        });
+        assert_eq!(fetch_bounded_http(&url, 2), None);
+        assert_eq!(fetch_bounded_http(&url, 4), Some(b"clip".to_vec()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sends_one_user_agent_and_respects_explicit_headers() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for expected in [browser_identity::user_agent(), "Test/1"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut agents = Vec::new();
+                for line in BufReader::new(&stream).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("user-agent") {
+                            agents.push(value.trim().to_owned());
+                        }
+                    }
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                assert_eq!(agents, [expected]);
+            }
+        });
+        fetch(&url).unwrap();
+        request("GET", &url, None, &[("uSeR-aGeNt".into(), "Test/1".into())]).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_streams_html_errors_but_subresources_still_fail() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/error-document", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for body in ["<h1>Missing</h1>", "<h1>Missing</h1>", ""] {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Type: Text/HTML; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut html = Vec::new();
+        let meta = fetch_navigation(&url, &mut |chunk| html.extend_from_slice(chunk)).unwrap();
+        assert_eq!(meta.status, 404);
+        assert_eq!(meta.final_url, url);
+        assert_eq!(html, b"<h1>Missing</h1>");
+        let row = network_log().into_iter().find(|e| e.url == url).unwrap();
+        assert_eq!(row.status, 404);
+        assert!(!row.ok);
+        assert!(fetch_streaming(&url, &mut |_| panic!("error body leaked")).is_err());
+        assert_eq!(
+            fetch_navigation(&url, &mut |_| {}).err().unwrap().status,
+            404
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_http_status_is_preserved_without_retrying() {
+        // A second request would hit the closed listener and mask the HTTP
+        // denial with a transport error.
+        for (expected, status) in [(403, "403 Forbidden"), (404, "404 Not Found")] {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/missing.css", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            });
+            let failure = fetch_navigation(&url, &mut |_| {}).err().unwrap();
+            assert_eq!(failure.status, expected);
+            let row = network_log().into_iter().find(|e| e.url == url).unwrap();
+            assert_eq!(row.error, Some("http"));
+            assert_eq!(row.status, expected);
+            assert!(!row.ok);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn connection_errors_are_distinguished_from_statuses() {
         assert!(is_connection_error("request failed: connection refused"));
         assert!(!is_connection_error("HTTP error status 404 for https://x"));
@@ -2167,6 +2595,32 @@ mod tests {
     }
 
     #[test]
+    fn body_cache_only_serves_plain_gets() {
+        let plain = RequestOpts::default();
+        assert!(can_use_body_cache("GET", &[], plain));
+        assert!(!can_use_body_cache("POST", &[], plain));
+        let origin = [("Origin".into(), "https://example.org".into())];
+        assert!(!can_use_body_cache("GET", &origin, plain));
+        // Even a headerless same-origin fetch needs the original HTTP metadata.
+        for opts in [
+            RequestOpts {
+                allow_error_status: true,
+                ..plain
+            },
+            RequestOpts {
+                follow_redirects: false,
+                ..plain
+            },
+            RequestOpts {
+                credentials: false,
+                ..plain
+            },
+        ] {
+            assert!(!can_use_body_cache("GET", &[], opts));
+        }
+    }
+
+    #[test]
     fn cache_header_round_trips_and_falls_back() {
         // A new-format entry: the header carries the post-redirect URL + content-type, the body
         // follows it byte-for-byte (the redirect target is recovered on a cache hit).
@@ -2263,6 +2717,12 @@ mod tests {
                 socket.read().unwrap(),
                 tungstenite::Message::Close(_)
             ));
+            // Reading Close queues the reply. Dropping the stream before flushing it
+            // can let the client observe TCP EOF without a WebSocket close frame.
+            assert!(matches!(
+                socket.flush(),
+                Err(tungstenite::Error::ConnectionClosed)
+            ));
         });
         let (events, incoming) = channel();
         let (outgoing, commands) = channel();
@@ -2276,7 +2736,8 @@ mod tests {
         outgoing.send((1, payload.clone())).unwrap();
         assert_eq!(receive(), (42, 2, payload));
         outgoing.send((2, String::new())).unwrap();
-        assert_eq!(receive().1, 3);
+        let closed = receive();
+        assert_eq!(closed.1, 3, "expected a close event, got {closed:?}");
         client.join().unwrap();
         server.join().unwrap();
     }

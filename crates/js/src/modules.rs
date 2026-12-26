@@ -3,9 +3,27 @@ use crate::*;
 /// Bound on distinct fetched modules, shared by static and dynamic imports.
 pub(crate) const MODULE_CAP: usize = 800;
 
+/// Prefetched source text and the page's resolver for imports discovered by Lumen.
+pub struct ModuleSources {
+    pub sources: HashMap<String, String>,
+    pub resolve_import: Option<ImportResolver>,
+}
+
+type ImportResolver = Box<dyn Fn(&str, &str) -> Option<String> + Send>;
+
+impl From<HashMap<String, String>> for ModuleSources {
+    fn from(sources: HashMap<String, String>) -> Self {
+        Self {
+            sources,
+            resolve_import: None,
+        }
+    }
+}
+
 /// URL source cache; Lumen owns parsing, module identities, linking and evaluation.
 pub(crate) struct ModuleRegistry {
     sources: RefCell<HashMap<String, String>>,
+    resolve_import: Option<ImportResolver>,
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     base_url: String,
 }
@@ -29,60 +47,45 @@ impl ModuleRegistry {
         Some(source)
     }
 
-    fn load(
-        &self,
-        specifier: &str,
-        referrer: &str,
-        attr: Option<&str>,
-    ) -> Option<(String, String)> {
+    fn load(&self, specifier: &str, referrer: &str) -> Option<(String, String)> {
         let base = if referrer.is_empty() {
             &self.base_url
         } else {
             referrer
         };
-        let key = Self::resolve_specifier(specifier, base);
-        self.source_for(&key).map(|source| {
-            let source = if attr.is_none() {
-                prepare_module_source(&source)
-            } else {
-                source
-            };
-            (key, source)
-        })
+        let key = match &self.resolve_import {
+            Some(resolve) => resolve(specifier, base)?,
+            None => Self::resolve_specifier(specifier, base),
+        };
+        self.source_for(&key).map(|source| (key, source))
     }
 }
 
-/// Lumen supplies import.meta.url; the browser also supplies the URL resolver required by HTML.
-/// Build the resolver in the global environment and capture the module URL explicitly: author
-/// bindings named `globalThis`, `URL`, or `Function` must not shadow the resolver's intrinsics.
-pub(crate) fn prepare_module_source(source: &str) -> String {
-    const PRELUDE: &str =
-        "import.meta.resolve = (function(){}).constructor('base', 'return function(specifier) { return new globalThis.URL(specifier, base).href; };')(import.meta.url);\n";
-    if source.starts_with("#!") {
-        let split = source.find('\n').unwrap_or(source.len());
-        format!("{}\n{PRELUDE}{}", &source[..split], &source[split..])
-    } else {
-        format!("{PRELUDE}{source}")
-    }
+/// Lumen captures the original module URL for each native resolver. Use the
+/// same conversions as new URL(specifier, base) without consulting page globals.
+pub(crate) fn resolve_meta(ctx: &mut Ctx, base: &str, args: &[Value]) -> Result<Value, Value> {
+    let input = args.first().cloned().unwrap_or(Value::Undefined);
+    let url = url::parse(ctx, &[input, Value::str(base)], false)?
+        .ok_or_else(|| ctx.make_error("TypeError", "Invalid URL"))?;
+    Ok(js_str(ctx, &url.href()))
 }
 
 /// Install one loader for static dependencies and later dynamic imports.
 pub(crate) fn install_module_loader(
     engine: &mut Engine,
-    sources: HashMap<String, String>,
+    modules: ModuleSources,
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     base_url: &str,
 ) -> Rc<ModuleRegistry> {
     let registry = Rc::new(ModuleRegistry {
-        sources: RefCell::new(sources),
+        sources: RefCell::new(modules.sources),
+        resolve_import: modules.resolve_import,
         fetcher,
         base_url: base_url.to_string(),
     });
     let loader = registry.clone();
     engine.set_import_base(base_url);
-    engine.set_module_loader_attrs(move |specifier, referrer, attr| {
-        loader.load(specifier, referrer, attr)
-    });
+    engine.set_module_loader(move |specifier, referrer| loader.load(specifier, referrer));
     registry
 }
 
@@ -98,11 +101,9 @@ pub(crate) fn run_one_entry(
         None => Some(format!("entry module not found: {entry}")),
         Some(source) => {
             let loader = registry.clone();
-            match engine.eval_module_attrs(
-                &prepare_module_source(&source),
-                entry,
-                move |specifier, referrer, attr| loader.load(specifier, referrer, attr),
-            ) {
+            match engine.eval_module(&source, entry, move |specifier, referrer| {
+                loader.load(specifier, referrer)
+            }) {
                 Ok(lumen::Completion::Value(_)) => None,
                 Ok(lumen::Completion::Throw { name, message }) => Some(if name.is_empty() {
                     message
@@ -129,9 +130,9 @@ pub fn run_modules(
     doc: dom::Document,
     url: &str,
     entries: Vec<String>,
-    modules: HashMap<String, String>,
+    modules: impl Into<ModuleSources>,
     fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
-    request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+    request_fetcher: crate::RequestFetcher,
     cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
     cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
 ) -> (dom::Document, Vec<EvalOutput>) {
@@ -150,27 +151,6 @@ pub fn run_modules(
     );
     drop(session);
     (snapshot, outputs)
-}
-
-/// Escape a string for embedding inside a double-quoted JS string literal.
-pub(crate) fn js_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

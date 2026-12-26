@@ -1,126 +1,124 @@
 use crate::*;
 
-/// Compile+run a script in the current context, ignoring the result. Used for bootstraps where a
-/// failure would be a build-time bug (we surface it via a panic in debug-style assertions).
-pub(crate) fn eval_internal(scope: &mut Ctx, source: &str, name: &str) -> bool {
-    match eval_value(scope, source) {
-        Ok(_) => true,
-        Err(error) => {
-            let text = error.to_rust_string_lossy(scope);
-            host_state(scope)
-                .console
-                .borrow_mut()
-                .push(format!("{name}: {text}"));
-            false
+pub(super) fn remove_globals(ctx: &mut Ctx, names: &[&str]) -> Result<(), Value> {
+    let g = ctx.global_this();
+    let reflect = ctx.member_get(&g, "Reflect")?;
+    let delete = ctx.member_get(&reflect, "deleteProperty")?;
+    for name in names {
+        let removed = ctx.invoke(
+            delete.clone(),
+            reflect.clone(),
+            &[g.clone(), Value::str(*name)],
+        )?;
+        if !removed.boolean_value(ctx) {
+            return Err(ctx.make_error("TypeError", "Cannot remove host binding"));
         }
     }
+    Ok(())
 }
 
-pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) {
-    #[derive(Clone)]
-    struct EventBrands(Value);
+pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
+    // Lumen can interrupt any of these operations, including from a native
+    // callback creating a child realm. Never unwind through that boundary.
     let global = scope.global_this();
-    if !scope.op_state().has::<EventBrands>() {
-        let constructor = scope.member_get(&global, "Symbol").ok().expect("Symbol");
-        let brands = scope
-            .invoke(constructor, Value::Undefined, &[])
-            .ok()
-            .expect("event brand");
-        scope.op_state().put(EventBrands(brands));
-    }
-    let brands = scope.op_state().get::<EventBrands>().unwrap().0.clone();
-    scope
-        .member_set(&global, "__eventBrands", brands)
-        .ok()
-        .expect("event brands");
-    install_console_sink(scope, &global);
+    install_console_sink(scope, &global).map_err(|_| "console installation")?;
     install_dom_primitives(scope, &global);
+    wrappers::install(scope, &global).map_err(|_| "DOM wrappers")?;
+    collections::install(scope).map_err(|_| "DOM collections")?;
+    tree::install(scope, &global).map_err(|_| "DOM tree operations")?;
     // Test harness host operations are retained privately, never exposed to page scripts.
-    eval_internal(scope, "delete globalThis.$262", "<hide-host>");
-    // Build `window`/`self`/`globalThis` aliases + the JS `document` over the primitives.
-    eval_internal(scope, DOCUMENT_BOOTSTRAP, "<document>");
+    remove_globals(scope, &["$262"]).map_err(|_| "hide host")?;
+    primitives::install_base64(scope).map_err(|_| "base64")?;
     // Timers / event loop.
-    eval_internal(scope, TIMERS_BOOTSTRAP, "<timers>");
+    timers::install(scope).map_err(|_| "timers")?;
+    configure_page(scope, url)?;
+    encoding::install(scope).map_err(|_| "Encoding")?;
+    computed::install(scope).map_err(|_| "computed style")?;
+    url::install(scope).map_err(|_| "URL")?;
+    scope.set_import_meta_resolver_for_host(modules::resolve_meta);
+    reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
+    events::install(scope, &global).map_err(|_| "DOM events")?;
+    environment::navigator::install(scope, &global)
+        .map_err(|_| "browser bootstrap: set browser identity")?;
+    environment::install(scope).map_err(|_| "window")?;
+    environment::nodes::install(scope).map_err(|_| "Node interfaces")?;
+    environment::documents::install(scope).map_err(|_| "DOMImplementation")?;
+    environment::xml::install(scope).map_err(|_| "DOMParser")?;
+    environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
+    interfaces::install(scope, &global).map_err(|_| "browser interfaces")?;
+    environment::cssom::install(scope).map_err(|_| "CSSOM")?;
+
+    environment::shadow::install(scope).map_err(|_| "shadow DOM")?;
+    environment::frames::install(scope).map_err(|_| "frames")?;
+    environment::template::install(scope).map_err(|_| "template content")?;
+    environment::custom::install(scope).map_err(|_| "custom elements")?;
+    environment::streams::install(scope).map_err(|_| "streams")?;
+    environment::blob::install(scope).map_err(|_| "Blob")?;
+    environment::clone::install(scope).map_err(|_| "structured clone")?;
+    environment::socket::install(scope).map_err(|_| "websocket")?;
+    environment::headers::install(scope).map_err(|_| "headers")?;
+    environment::form::install(scope).map_err(|_| "FormData")?;
+    environment::body::install(scope).map_err(|_| "fetch bodies")?;
+    environment::cache::install(scope).map_err(|_| "CacheStorage")?;
+    environment::media::install(scope).map_err(|_| "media")?;
+    environment::mse::install(scope).map_err(|_| "MediaSource")?;
+    environment::network::install(scope).map_err(|_| "network")?;
+    environment::service::install(scope).map_err(|_| "service workers")?;
+    environment::cookies::install(scope).map_err(|_| "cookie store")?;
+    environment::channel::install(scope).map_err(|_| "worker channels")?;
+    environment::animation::install(scope).map_err(|_| "animation")?;
+    environment::ranges::install(scope).map_err(|_| "ranges")?;
+    environment::points::install(scope).map_err(|_| "viewport hit testing")?;
+    environment::observers::install(scope).map_err(|_| "observers")?;
+    environment::performance::install(scope).map_err(|_| "performance")?;
+    // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the native window bindings.
+    indexeddb::install(scope).map_err(|_| "IndexedDB")?;
+    webcrypto::install(scope).map_err(|_| "Web Crypto")?;
+    svg_interfaces::members::install(scope).map_err(|_| "SVG members")?;
+    Ok(())
+}
+
+fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
+    let global = scope.global_this();
     let page_url = js_str(scope, url);
     scope
         .member_set(&global, "__pageURL", page_url)
-        .ok()
-        .expect("set URL");
+        .map_err(|_| "browser bootstrap: set URL")?;
     *host_state(scope).page_url.borrow_mut() = url.to_string();
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
-        ("__innerWidth", vw),
-        ("__innerHeight", vh),
-        ("__devicePixelRatio", dpr),
+        ("innerWidth", vw),
+        ("outerWidth", vw),
+        ("innerHeight", vh),
+        ("outerHeight", vh),
+        ("devicePixelRatio", dpr),
         ("__responseBodySize", response_body_size() as f64),
     ] {
         scope
             .member_set(&global, name, Value::Num(num))
-            .ok()
-            .expect("set metrics");
+            .map_err(|_| "browser bootstrap: set metrics")?;
     }
-    scope
-        .member_set(
-            &global,
-            "__crossOriginIsolated",
-            Value::Bool(cross_origin_isolated()),
-        )
-        .ok()
-        .expect("set isolation");
-    eval_internal(scope, BROWSER_ENV_BOOTSTRAP, "<browser-env>");
-    eval_internal(scope, include_str!("bootstrap/scripts.js"), "<scripts>");
-    // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
-    eval_internal(scope, INDEXEDDB_BOOTSTRAP, "<indexeddb>");
-    // Web Crypto SubtleCrypto (digest + HMAC) — depends on `crypto` from browser-env.
-    eval_internal(scope, WEBCRYPTO_BOOTSTRAP, "<webcrypto>");
-    // SVG DOM (SVG* interfaces, animated-attribute reflection, SMIL) — depends on browser-env.
-    eval_internal(scope, SVG_BOOTSTRAP, "<svg>");
-    // Expose elements with an `id` as named globals (HTML named-properties-on-window). The DOM is
-    // already fully parsed by the time the environment is installed (the engine batches scripts
-    // after `parser.finish()`), so every static-markup id is visible to author scripts that follow.
-    eval_internal(
-        scope,
-        "if (typeof __installNamedGlobals === 'function') { __installNamedGlobals(); }",
-        "<named-globals>",
-    );
+    Ok(())
 }
 
-/// JS bootstrap that builds `window`/`self`/`globalThis` aliases and the `document` object +
-/// element wrapper layer on top of the node-id native primitives (`__createElement`, `__getAttr`,
-/// `__appendChild`, ...). This replaces the old Rust-side per-node wrapper closures: every element
-/// is a plain JS object carrying a hidden `__node` id, with accessors/methods that call the
-/// primitives. The browser-env bootstrap's `canon`/`enrichElement` machinery then layers wrapper
-/// caching, `style`/`classList`/`dataset` write-through, and the DOM interface prototype chain on
-/// top — exactly as before — because these wrappers expose the same shape the old native layer did
-/// (fresh object carrying `__node`, with the same method/accessor names).
-pub(crate) const DOCUMENT_BOOTSTRAP: &str = include_str!("bootstrap/document.js");
+pub(crate) fn bind_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
+    configure_page(scope, url)?;
+    environment::location::bind_page(scope).map_err(|_| "location binding")?;
+    environment::performance::bind_page(scope).map_err(|_| "page binding")?;
+    environment::pip::install(scope).map_err(|_| "Picture-in-Picture")?;
+    environment::locks::install(scope).map_err(|_| "Web Locks")?;
+    // A prewarmed realm starts at about:blank. Open the origin bucket only
+    // after the browser has synchronized location with the navigation.
+    storage::install(scope).map_err(|_| "Web Storage")?;
+    scripts::install(scope).map_err(|_| "script state")?;
+    collections::queries::window_names(scope).map_err(|_| "named globals")?;
+    Ok(())
+}
 
-/// JS bootstrap implementing the timer / event-loop APIs. Engine-agnostic — reused verbatim.
-/// All scheduling lives here; Rust only drives via `__runDueTimers()` and reads `__timerErrors`.
-pub(crate) const TIMERS_BOOTSTRAP: &str = include_str!("bootstrap/timers.js");
-
-/// JS bootstrap implementing the standard browser environment (navigator/location/history/
-/// storage/screen/matchMedia/getComputedStyle/event model/observers/URL/etc.) plus the per-node
-/// wrapper cache, `style`/`classList`/`dataset` write-through, and the DOM interface class
-/// hierarchy. Engine-agnostic — reused verbatim from the prior implementation; it talks to the
-/// document via the JS `document` layer + the node-id `document.__getAttr/__setAttr/__removeAttr`
-/// helpers (now built over the native primitives in DOCUMENT_BOOTSTRAP).
-pub(crate) const BROWSER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/browser_env.js");
-
-/// In-memory IndexedDB (`indexedDB`, IDBDatabase/ObjectStore/Index/Cursor/KeyRange/…). A pure-JS
-/// implementation backed by per-realm in-memory stores; values are deep-copied with `structuredClone`
-/// and requests/transactions run asynchronously on the microtask queue. Not persisted to disk.
-pub(crate) const INDEXEDDB_BOOTSTRAP: &str = include_str!("bootstrap/indexeddb.js");
-
-/// Web Crypto `crypto.subtle` (digest for SHA-1/256/384/512 and HMAC sign/verify/generate/import/
-/// export), a pure-JS implementation layered onto the `crypto` object from browser-env (whose
-/// getRandomValues already uses the OS CSPRNG via the `__cryptoRandom` native).
-pub(crate) const WEBCRYPTO_BOOTSTRAP: &str = include_str!("bootstrap/webcrypto.js");
-
-/// SVG DOM: the SVG* IDL interface constructors, animated-attribute reflection
-/// (SVGAnimatedLength.baseVal/animVal), and a SMIL animation engine. Depends on the element
-/// wrapper machinery + DOMException from <browser-env>; enrichElement calls into `__svgEnrich`.
-pub(crate) const SVG_BOOTSTRAP: &str = include_str!("bootstrap/svg.js");
+pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
+    prepare_environment(scope, url)?;
+    bind_page(scope, url)
+}
 
 // ---------------------------------------------------------------------------------------------
 // Event loop drain + script evaluation against a Lumen realm.
@@ -133,13 +131,32 @@ pub(crate) const EVENT_LOOP_CAP: usize = 10_000;
 /// Batch evaluators keep their existing run-to-idle behavior.
 pub(crate) struct RenderTurns;
 
+/// Only an explicit host tick has spare time for more than one task.
+/// Script evaluation and input commands retain a single task boundary.
+pub(crate) struct HostTick;
+
+/// The first live drain shares its operation deadline with all page scripts.
+pub(crate) struct LoadStart(pub(crate) std::time::Instant);
+
 /// Evaluate in the persistent realm, capturing thrown values and console output.
 pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutput {
+    run_operation(scope, |ctx| {
+        let result = eval_value(ctx, source);
+        if name == "<script>" {
+            scripts::clear(ctx);
+        }
+        result
+    })
+}
+
+/// Every host operation receives the same microtask checkpoint and console
+/// capture as a script evaluated in the persistent realm.
+pub(crate) fn run_operation(
+    scope: &mut Ctx,
+    run: impl FnOnce(&mut Ctx) -> Result<Value, Value>,
+) -> EvalOutput {
     host_state(scope).console.borrow_mut().clear();
-    let result = eval_value(scope, source);
-    if name == "<script>" {
-        eval_internal(scope, "__scriptSetCurrent(null)", "<script-end>");
-    }
+    let result = run(scope);
     scope.drain_microtasks_for_host();
     let (value, error) = if scope.execution_cancelled() {
         (None, Some(EXECUTION_STOPPED.to_string()))
@@ -173,8 +190,8 @@ pub(crate) fn pump_realms(scope: &mut Ctx) -> (bool, usize) {
 }
 
 /// Drive the event loop to completion (or the time/iteration cap) after page sources have run.
-/// Fires the DOM lifecycle events, then alternates Lumen microtask checkpoints with the JS
-/// `__runDueTimers()` driver. Folds any console output + `__timerErrors` produced during the
+/// Fires the DOM lifecycle events, then alternates Lumen microtask checkpoints with the native
+/// timer driver. Folds any console output + `__timerErrors` produced during the
 /// drain into the last result (matching the prior behavior).
 /// Returns whether any timer/microtask actually fired (so `tick` can skip a DOM snapshot when
 /// nothing happened).
@@ -188,23 +205,26 @@ pub(crate) fn drain_event_loop(
         state.console.borrow_mut().clear();
     }
 
+    crate::iframe::begin_frame_drain(scope);
     // Reset the per-drain interval-fired set, then fire lifecycle events
     // (readystatechange/DOMContentLoaded/load) — idempotent, so re-running on a tick costs nothing.
-    eval_internal(
-        scope,
-        "if (typeof __beginDrain === 'function') { __beginDrain(); } \
-         if (typeof __fireLifecycleEvents === 'function') { __fireLifecycleEvents(); }",
-        "<lifecycle>",
-    );
+    call_global_fn(scope, "__beginDrain", &[]);
+    call_global_fn(scope, "__fireLifecycleEvents", &[]);
 
     // Interpreter safe points enforce the host deadline even inside a single callback.
     // These shorter budgets additionally bound cooperative event-loop work.
     let render_turn = scope.op_state().has::<RenderTurns>();
-    let start = std::time::Instant::now();
+    let tick = scope.op_state().take::<HostTick>().is_some();
+    let initial_version = tick.then(|| host_state(scope).dom_version.get());
+    let load = scope.op_state().take::<LoadStart>();
+    let start = load
+        .as_ref()
+        .map_or_else(std::time::Instant::now, |load| load.0);
     // Idle budget keeps ticks snappy; the network budget is raised because a page legitimately
     // waiting on a slow request (the slowest imlunahey _serverFn is ~6.8s) needs longer than 3s.
     let idle_budget = std::time::Duration::from_millis(3000);
     let network_budget = std::time::Duration::from_millis(15000);
+    let mut budget = idle_budget;
     let mut iterations = 0usize;
     let mut did_work = false;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
@@ -240,7 +260,7 @@ pub(crate) fn drain_event_loop(
         // ticks cheap. Worker fetches resolve inside pump_workers below, which also reports the live
         // worker in-flight count.
         let in_flight = page_in_flight + worker_in_flight;
-        let budget = if in_flight > 0 {
+        budget = if in_flight > 0 {
             network_budget
         } else {
             idle_budget
@@ -254,13 +274,45 @@ pub(crate) fn drain_event_loop(
         // Then run one due timer/microtask from the JS event loop, and advance any dedicated
         // workers' loops (their queued message deliveries / fetches / timers run in their own
         // contexts). pump_workers reports whether it did work and the worker in-flight tally.
-        let ran = run_due_timers(scope);
+        let ran = if render_turn {
+            timers::run_phase(scope, "task")
+        } else {
+            run_due_timers(scope)
+        };
+        // The microtask queue is shared by all realms. Finish the page task
+        // before a child frame or worker can drain it against its own globals.
+        if ran {
+            scope.drain_microtasks_for_host();
+        }
         let (wran, wif) = pump_realms(scope);
         worker_in_flight = wif;
         iterations += 1;
         if render_turn {
             did_work |= ran || wran;
             scope.drain_microtasks_for_host();
+            // Let cooperative schedulers resume work within this frame.
+            // Yield at a DOM change or a pending animation frame, and keep
+            // the microtask checkpoint above between individual tasks.
+            if tick
+                && ran
+                && !wran
+                && iterations < EVENT_LOOP_CAP
+                && start.elapsed() < std::time::Duration::from_millis(12)
+                && initial_version == Some(host_state(scope).dom_version.get())
+                && !timers::has_frame(scope)
+            {
+                continue;
+            }
+            // A backlog of timeouts must not postpone rendering callbacks.
+            // Checkpoint between callbacks so cancellation remains observable.
+            while iterations < EVENT_LOOP_CAP
+                && start.elapsed() < budget
+                && timers::run_phase(scope, "frame")
+            {
+                iterations += 1;
+                did_work = true;
+                scope.drain_microtasks_for_host();
+            }
             break;
         }
         if ran || wran {
@@ -299,6 +351,12 @@ pub(crate) fn drain_event_loop(
         }
     }
 
+    // Even when a live load yields before its first timer, finish promise
+    // jobs queued by lifecycle listeners or the last task.
+    if load.is_some() {
+        scope.drain_microtasks_for_host();
+    }
+
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
     if resolve_completed_fetches(scope, fetch_rx) {
@@ -311,6 +369,13 @@ pub(crate) fn drain_event_loop(
         scope.drain_microtasks_for_host();
     }
 
+    // The final sweeps must not restart a backlog after a live load yielded.
+    // Pending callbacks remain in the same realm for subsequent render turns.
+    let can_run_task = || {
+        !render_turn
+            && (load.is_none() || (iterations < EVENT_LOOP_CAP && start.elapsed() < budget))
+    };
+
     // MutationObserver delivery: callbacks fire as a microtask after the task. If the task queued
     // any DOM mutations, deliver them; a delivered callback may itself mutate the DOM, so loop
     // (bounded) until the queue drains or we hit the cap (guards against infinite mutation loops).
@@ -322,15 +387,11 @@ pub(crate) fn drain_event_loop(
         };
         let mut rounds = 0usize;
         while rounds < 64 && has_mutations(scope) {
-            eval_internal(
-                scope,
-                "if (typeof __deliverMutations === 'function') { __deliverMutations(); }",
-                "<mutations>",
-            );
+            call_global_fn(scope, "__deliverMutations", &[]);
             scope.drain_microtasks_for_host();
             // A callback may have scheduled timers; let one round of due work run so e.g. a
             // setTimeout(0) inside an observer still progresses within this drain.
-            if !render_turn {
+            if can_run_task() {
                 run_due_timers(scope);
             }
             scope.drain_microtasks_for_host();
@@ -344,10 +405,10 @@ pub(crate) fn drain_event_loop(
     // loop until both go quiet (bounded).
     if !render_turn {
         let mut rounds = 0usize;
-        loop {
+        while can_run_task() {
             let (w, wif) = pump_realms(scope);
             scope.drain_microtasks_for_host();
-            let p = run_due_timers(scope);
+            let p = can_run_task() && run_due_timers(scope);
             scope.drain_microtasks_for_host();
             if w || p {
                 did_work = true;
@@ -377,11 +438,18 @@ pub(crate) fn drain_event_loop(
     }
     // Collect timer/microtask errors recorded JS-side.
     let mut extra: Vec<String> = Vec::new();
-    if let Some(joined) = eval_to_string(scope, "(globalThis.__timerErrors || []).join('\\u0000')")
-    {
-        for e in joined.split('\u{0}') {
-            if !e.is_empty() {
-                extra.push(format!("⚠ {e}"));
+    let global = scope.global_this();
+    if let Ok(errors) = scope.member_get(&global, "__timerErrors") {
+        let len = scope
+            .member_get(&errors, "length")
+            .ok()
+            .and_then(|v| v.as_num_opt())
+            .unwrap_or_default() as usize;
+        for i in 0..len.min(1024) {
+            if let Ok(Value::Str(message)) = scope.member_get(&errors, &i.to_string()) {
+                if !message.is_empty() {
+                    extra.push(format!("⚠ {message}"));
+                }
             }
         }
     }
@@ -400,12 +468,9 @@ pub(crate) fn drain_event_loop(
     did_work
 }
 
-/// Run `globalThis.__runDueTimers()` and return its boolean result (false if absent/empty).
+/// Run the next eligible timer and report whether it fired.
 pub(crate) fn run_due_timers(scope: &mut Ctx) -> bool {
-    eval_to_bool(
-        scope,
-        "(typeof __runDueTimers === 'function') && __runDueTimers()",
-    )
+    timers::run_phase(scope, "")
 }
 
 /// Drain all currently-available background fetch completions (non-blocking `try_recv`) and settle
@@ -440,11 +505,7 @@ pub(crate) fn deliver_fetch_completion(scope: &mut Ctx, completion: FetchComplet
             call_global_fn(scope, "__resolveFetch", &[Value::Num(id as f64), envelope]);
         }
         None => {
-            eval_internal(
-                scope,
-                &format!("if (typeof __rejectFetch === 'function') {{ __rejectFetch({id}); }}"),
-                "<rejectFetch>",
-            );
+            call_global_fn(scope, "__rejectFetch", &[Value::Num(id as f64)]);
         }
     }
 }
@@ -481,17 +542,4 @@ pub(crate) fn deliver_ws_event(scope: &mut Ctx, id: u64, kind: u8, payload: &str
         "__wsDeliver",
         &[Value::Num(id as f64), Value::Num(kind as f64), payload],
     );
-}
-
-/// Evaluate an internal expression, returning its boolean coercion. Errors → false.
-pub(crate) fn eval_to_bool(scope: &mut Ctx, source: &str) -> bool {
-    eval_value(scope, source)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-}
-
-pub(crate) fn eval_to_string(scope: &mut Ctx, source: &str) -> Option<String> {
-    eval_value(scope, source)
-        .ok()
-        .map(|v| v.to_rust_string_lossy(scope))
 }

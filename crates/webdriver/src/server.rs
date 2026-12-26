@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -65,6 +65,7 @@ fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, 
             "No usable page font",
         ));
     }
+    engine.track_history(0, 1);
     engine.set_viewport(width, height, scale);
     engine.load_url("about:blank");
     for _ in 0..5 {
@@ -74,6 +75,17 @@ fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, 
 }
 
 impl Session {
+    fn record_navigation(&mut self, url: String, replace: bool) {
+        if replace {
+            self.history[self.history_index] = url.clone();
+        } else {
+            self.history.truncate(self.history_index + 1);
+            self.history.push(url.clone());
+            self.history_index += 1;
+        }
+        self.url = url;
+    }
+
     /// Create a fresh background window at `about:blank` and return its handle. Does not switch to
     /// it (the W3C `New Window` command leaves the current window unchanged).
     fn new_window(&mut self) -> Result<String, WdError> {
@@ -201,15 +213,44 @@ pub fn run(port: u16) -> std::io::Result<()> {
 
 /// Serve on an already-bound listener (used by tests with an ephemeral port).
 ///
-/// Single-threaded by design: an [`engine::Engine`] owns a V8 isolate that is not `Send`, so every
-/// session must live on one thread. WebDriver clients issue commands sequentially, so we handle one
-/// connection at a time. The [`Mutex`] is kept for interior-mutability ergonomics.
+/// Keep all engines and command handling on this thread. Only socket acceptance
+/// blocks on a helper thread, so timers and completed fetches can advance while
+/// a client is idle. A rendezvous channel leaves queued connections to the OS.
 pub fn serve(listener: TcpListener) -> std::io::Result<()> {
-    let sessions = Mutex::new(Sessions::default());
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
+    let (tx, rx) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("webdriver-accept".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let mut sessions = Mutex::new(Sessions::default());
+    let interval = Duration::from_millis(16);
+    let mut next_tick = Instant::now();
+    loop {
+        let active = &mut sessions.get_mut().unwrap().map;
+        let stream = if active.is_empty() {
+            let Ok(stream) = rx.recv() else { break };
+            stream
+        } else {
+            if Instant::now() >= next_tick {
+                // Rendering already consumes part of the frame interval.
+                // Still check the request channel after every frame.
+                next_tick = Instant::now() + interval;
+                for session in active.values_mut() {
+                    if !session.engine.script_execution_stopped() {
+                        session.engine.tick();
+                    }
+                }
+            }
+            match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+                Ok(stream) => stream,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         };
         let _ = handle_connection(stream, &sessions);
     }
@@ -427,18 +468,14 @@ fn with_session<T>(
 fn settle_navigation(session: &mut Session) {
     // Bound script redirect chains; each document also has its own execution deadline.
     for _ in 0..5 {
+        for (url, replace) in session.engine.take_history_changes() {
+            session.record_navigation(url, replace);
+        }
         let Some((url, replace)) = session.engine.take_navigation_request() else {
             break;
         };
         let same_document = engine::Engine::is_fragment_navigation(&session.url, &url);
-        if replace {
-            session.history[session.history_index] = url.clone();
-        } else {
-            session.history.truncate(session.history_index + 1);
-            session.history.push(url.clone());
-            session.history_index = session.history.len() - 1;
-        }
-        session.url = url.clone();
+        session.record_navigation(url.clone(), replace);
         if !same_document {
             load_and_wait(session, &url, Duration::from_secs(8));
         }
@@ -493,8 +530,11 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
     sessions.lock().unwrap().map.insert(id.clone(), session);
 
     let returned_caps = obj(vec![
-        ("browserName", Json::Str("from-scratch-browser".to_string())),
-        ("browserVersion", Json::Str("0.1.0".to_string())),
+        ("browserName", Json::Str(browser_identity::NAME.to_string())),
+        (
+            "browserVersion",
+            Json::Str(browser_identity::VERSION.to_string()),
+        ),
         ("platformName", Json::Str(std::env::consts::OS.to_string())),
         (
             "acceptInsecureCerts",
@@ -673,10 +713,7 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         .to_string();
 
     with_session(id, sessions, |s| {
-        s.history.truncate(s.history_index + 1);
-        s.history.push(url.clone());
-        s.history_index = s.history.len() - 1;
-        s.url = url.clone();
+        s.record_navigation(url.clone(), false);
         load_and_wait(s, &url, Duration::from_secs(8));
         Ok(Json::Null)
     })
@@ -684,6 +721,9 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
 /// Load a top-level document and wait for its initial event-loop work to settle.
 fn load_and_wait(session: &mut Session, url: &str, timeout: Duration) {
+    session
+        .engine
+        .track_history(session.history_index, session.history.len());
     session.engine.load_url(url);
     let start = Instant::now();
     while start.elapsed() < timeout && !session.engine.script_execution_stopped() {
@@ -696,16 +736,26 @@ fn load_and_wait(session: &mut Session, url: &str, timeout: Duration) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    for _ in 0..10 {
-        if session.engine.script_execution_stopped() {
-            break;
-        }
-        session.engine.tick();
-    }
+    settle_initial_content(&mut session.engine, start, timeout);
     // HTTP redirects belong to the current history entry, rather than adding another entry.
     if let Some(url) = session.engine.current_url() {
         session.url = url.to_owned();
         session.history[session.history_index] = session.url.clone();
+    }
+}
+
+fn settle_initial_content(engine: &mut engine::Engine, start: Instant, timeout: Duration) {
+    // A script-only shell can reach readyState complete before its first
+    // content. After the usual settling turns, drain active startup work
+    // only until the first content, an idle turn or the navigation deadline.
+    for turn in 1.. {
+        if engine.script_execution_stopped() || start.elapsed() >= timeout {
+            break;
+        }
+        let active = engine.tick();
+        if turn >= 10 && (!active || engine.has_layout_content()) {
+            break;
+        }
     }
 }
 
@@ -718,7 +768,7 @@ fn traverse_history(id: &str, delta: isize, sessions: &Mutex<Sessions>) -> WdRes
         s.history_index = next;
         let url = s.history[next].clone();
         s.url = url.clone();
-        if !s.engine.traverse_same_document_history(&url) {
+        if !s.engine.traverse_history_entry(&url, delta) {
             load_and_wait(s, &url, Duration::from_secs(8));
         }
         Ok(Json::Null)
@@ -1200,19 +1250,29 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
 }
 
 fn element_click(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let node = handle_node_js(eid)?;
-    // Read the rect center in CSS px.
-    let rect_expr = format!(
-        "(function(){{ var __n = {node}; if (!__n) return '__WD_NOELEM__'; var r = __n.getBoundingClientRect(); return JSON.stringify({{x: r.left + r.width/2, y: r.top + r.height/2}}); }})()"
-    );
+    let handle = eid
+        .parse::<usize>()
+        .map_err(|_| WdError::no_such_element())?;
     with_session(id, sessions, |s| {
-        let raw = s.engine.console_eval(&rect_expr);
-        if raw == "__WD_NOELEM__" {
-            return Err(WdError::no_such_element());
+        let _ = s.engine.render();
+        let r = s
+            .engine
+            .webdriver_first_rect(handle)
+            .ok_or_else(WdError::no_such_element)?;
+        // WebDriver's in-view center is based on the first client rectangle.
+        let left = r.x.max(0.);
+        let top = r.y.max(0.);
+        let right = (r.x + r.width).min(s.width as f32 / s.scale);
+        let bottom = (r.y + r.height).min(s.height as f32 / s.scale);
+        if left >= right || top >= bottom {
+            return Err(WdError::new(
+                400,
+                "element not interactable",
+                "Element has no visible client rectangle",
+            ));
         }
-        let v = parse(&raw).ok_or_else(|| WdError::javascript_error("bad rect"))?;
-        let cx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-        let cy = v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32;
+        let cx = ((left + right) / 2.).floor();
+        let cy = ((top + bottom) / 2.).floor();
         // Element Click includes the pointer's down/up sequence. Controls such as
         // Closure's widgets arm on mousedown before handling the click.
         for kind in ["mousemove", "mousedown", "mouseup"] {
@@ -1490,4 +1550,29 @@ fn get_timeouts(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
             ("implicit", Json::Num(0.0)),
         ]))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_shell_settles_until_content_then_yields() {
+        let mut engine = window_engine(160, 100, 1.).ok().unwrap();
+        engine.console_eval(
+            r#"
+            let turns = 0;
+            function step() {
+                document.body.setAttribute('data-step', ++turns);
+                if (turns === 18) document.body.textContent = 'ready';
+                if (turns < 25) setTimeout(step, 0);
+            }
+            setTimeout(step, 0);
+        "#,
+        );
+        assert!(!engine.has_layout_content());
+        settle_initial_content(&mut engine, Instant::now(), Duration::from_secs(5));
+        assert_eq!(engine.visible_text(), "ready");
+        assert_eq!(engine.console_eval("turns"), "18");
+    }
 }

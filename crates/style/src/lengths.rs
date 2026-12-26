@@ -10,6 +10,23 @@ pub enum EdgeSide {
     All,
 }
 
+/// The shell exposes one CSS viewport without retractable browser chrome.
+/// Small, large and dynamic viewport sizes therefore coincide on resize.
+fn viewport_length(value: f32, unit: &str) -> Option<f32> {
+    let basis = match unit {
+        "vw" | "svw" | "lvw" | "dvw" => assumed_viewport_width(),
+        "vh" | "svh" | "lvh" | "dvh" => assumed_viewport_height(),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => {
+            assumed_viewport_width().min(assumed_viewport_height())
+        }
+        "vmax" | "svmax" | "lvmax" | "dvmax" => {
+            assumed_viewport_width().max(assumed_viewport_height())
+        }
+        _ => return None,
+    };
+    Some(value * basis / 100.0)
+}
+
 /// Evaluate a CSS length value that may use the math functions `min()`, `max()`, `clamp()`, and
 /// `calc()`, resolving to a final px `f32`. `font_size_px` is the element's font size, used to
 /// resolve `em` (and is the basis for `%` would-be percentages — but percentages in lengths are
@@ -24,12 +41,27 @@ pub enum EdgeSide {
 /// Returns `None` for plain lengths that contain no math function — callers should only reach for
 /// this when a `(`/math token is present, then fall back to their own parser.
 pub(crate) fn eval_length(value: &str, font_size_px: f32) -> Option<f32> {
+    eval_with_container_height(value, font_size_px, None)
+}
+
+/// Resolve a length once the nearest size container's content height is known.
+pub fn eval_with_container_height(
+    value: &str,
+    font_size_px: f32,
+    container_height: Option<f32>,
+) -> Option<f32> {
+    eval_math(value, Some(font_size_px), container_height)
+}
+
+/// A missing font size selects number-only math and rejects dimension tokens.
+fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>) -> Option<f32> {
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
         chars: &chars,
         pos: 0,
-        font_size: font_size_px,
+        font_size,
+        container_height,
     };
     p.skip_ws();
     let v = p.parse_expr()?;
@@ -50,7 +82,8 @@ pub(crate) fn eval_length(value: &str, font_size_px: f32) -> Option<f32> {
 pub(crate) struct MathParser<'a> {
     chars: &'a [char],
     pos: usize,
-    font_size: f32,
+    font_size: Option<f32>,
+    container_height: Option<f32>,
 }
 
 impl<'a> MathParser<'a> {
@@ -217,20 +250,20 @@ impl<'a> MathParser<'a> {
             self.pos += 1;
         }
         let unit: String = self.chars[unit_start..self.pos].iter().collect();
+        if self.font_size.is_none() && !unit.is_empty() {
+            return None;
+        }
         match unit.as_str() {
             "" => Some(num), // unitless number (multiplier / line-height factor)
             "px" => Some(num),
             "rem" => Some(num * crate::cascade::root_em()),
-            "em" => Some(num * self.font_size),
+            "em" => Some(num * self.font_size?),
             "pt" => Some(num * 4.0 / 3.0),
-            "vw" => Some(num * assumed_viewport_width() / 100.0),
-            "vh" => Some(num * assumed_viewport_height() / 100.0),
-            "vmin" => Some(num * assumed_viewport_width().min(assumed_viewport_height()) / 100.0),
-            "vmax" => Some(num * assumed_viewport_width().max(assumed_viewport_height()) / 100.0),
+            "cqh" => Some(num * self.container_height? / 100.0),
             // Percentages in a length: no real basis at cascade time; approximate against the
             // assumed viewport width.
             "%" => Some(num / 100.0 * assumed_viewport_width()),
-            _ => None, // unknown unit
+            _ => viewport_length(num, &unit),
         }
     }
 }
@@ -291,14 +324,9 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
     } else if let Some(em) = num("em") {
         // em resolves against the element's own font size.
         Some(em * font_size)
-    } else if let Some(vw) = num("vw") {
-        Some(vw * assumed_viewport_width() / 100.0)
-    } else if let Some(vh) = num("vh") {
-        Some(vh * assumed_viewport_height() / 100.0)
-    } else if let Some(vmin) = num("vmin") {
-        Some(vmin * assumed_viewport_width().min(assumed_viewport_height()) / 100.0)
-    } else if let Some(vmax) = num("vmax") {
-        Some(vmax * assumed_viewport_width().max(assumed_viewport_height()) / 100.0)
+    } else if v.ends_with(|c: char| c.is_ascii_alphabetic()) {
+        let number = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        viewport_length(number.trim_end().parse().ok()?, &v[number.len()..])
     } else {
         v.parse::<f32>().ok()
     }
@@ -423,9 +451,24 @@ pub(crate) fn set_edge(edges: &mut Edges, side: EdgeSide, val: &str, font_size: 
     }
 }
 
+/// A ch length stays unresolved until the element's font is available.
+pub(crate) fn ch_count(value: &str) -> Option<f32> {
+    let v = value.trim();
+    let (number, unit) = v.split_at_checked(v.len().checked_sub(2)?)?;
+    if !unit.eq_ignore_ascii_case("ch") {
+        return None;
+    }
+    number.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 /// Set one margin side, tracking `auto` (which resolves to 0 in the f32 — the layout resolves it).
 pub(crate) fn set_margin_side(style: &mut ComputedStyle, side: EdgeSide, idx: usize, val: &str) {
-    if val.trim().eq_ignore_ascii_case("auto") {
+    let ch = ch_count(val);
+    style.margin_ch[idx] = ch.unwrap_or(0.);
+    if ch.is_some() {
+        style.margin_auto[idx] = false;
+        set_edge(&mut style.margin, side, "0", style.font_size);
+    } else if val.trim().eq_ignore_ascii_case("auto") {
         style.margin_auto[idx] = true;
         set_edge(&mut style.margin, side, "0", style.font_size);
     } else {
@@ -506,9 +549,10 @@ pub(crate) fn apply_border_shorthand(
     inherited_color: (u8, u8, u8),
 ) {
     let mut width: Option<f32> = None;
-    let mut color: Option<(u8, u8, u8)> = None;
+    let mut color = None;
     let mut saw_none = false;
-    for tok in val.split_whitespace() {
+    for token in tokenize_paren_aware(val) {
+        let tok = token.as_str();
         let lower = tok.to_ascii_lowercase();
         if lower == "none" || lower == "hidden" {
             saw_none = true;
@@ -528,7 +572,7 @@ pub(crate) fn apply_border_shorthand(
             }
         }
         if color.is_none() {
-            if let Some(c) = parse_color_ctx(tok, current_color, inherited_color) {
+            if let Some(c) = parse_border_color(tok, current_color, inherited_color) {
                 color = Some(c);
             }
         }
@@ -548,19 +592,74 @@ pub(crate) fn apply_border_shorthand(
         }
     }
     if let Some(c) = color {
-        style.border_color = c;
+        set_border_color(style, side, c);
     }
 }
 
-/// Parse a `font-weight` value: `bold` / `bolder` / numeric `>= 600` → true; `normal` /
-/// `lighter` / numeric `< 600` → false; unknown → `None` (leave inherited).
-pub(crate) fn parse_font_weight(val: &str) -> Option<bool> {
-    let v = val.trim().to_ascii_lowercase();
-    match v.as_str() {
-        "bold" | "bolder" => Some(true),
-        "normal" | "lighter" => Some(false),
-        other => other.parse::<u32>().ok().map(|n| n >= 600),
+/// The common sRGB tint form mixes a color with transparent. Premultiplication
+/// leaves the RGB channels intact and scales only coverage.
+pub(crate) fn parse_border_color(
+    token: &str,
+    current: (u8, u8, u8),
+    inherited: (u8, u8, u8),
+) -> Option<Rgba> {
+    if let Some(c) = parse_rgba_ctx(token, current, inherited) {
+        return Some(c);
     }
+    let lower = token.trim().to_ascii_lowercase();
+    let args = split_top_commas(lower.strip_prefix("color-mix(")?.strip_suffix(')')?);
+    let [space, tint, clear] = args.as_slice() else {
+        return None;
+    };
+    if space != "in srgb" || clear != "transparent" {
+        return None;
+    }
+    let (color, pct) = tint.rsplit_once(' ')?;
+    let amount = pct.strip_suffix('%')?.parse::<f32>().ok()?;
+    if !(0.0..=100.0).contains(&amount) {
+        return None;
+    }
+    let mut c = parse_rgba_ctx(color, current, inherited)?;
+    c.a = (c.a as f32 * amount / 100.).round() as u8;
+    Some(c)
+}
+
+pub(crate) fn set_border_color(style: &mut ComputedStyle, side: EdgeSide, c: Rgba) {
+    let i = match side {
+        EdgeSide::All => {
+            style.border_color = (c.r, c.g, c.b);
+            style.border_colors = (c.a != 255).then_some([c; 4]);
+            return;
+        }
+        EdgeSide::Top => 0,
+        EdgeSide::Right => 1,
+        EdgeSide::Bottom => 2,
+        EdgeSide::Left => 3,
+    };
+    let (r, g, b) = style.border_color;
+    style
+        .border_colors
+        .get_or_insert([Rgba { r, g, b, a: 255 }; 4])[i] = c;
+}
+
+/// Resolve CSS Fonts relative weights against the computed parent, before face matching.
+pub(crate) fn parse_font_weight(val: &str, parent: f32) -> Option<f32> {
+    let lower = val.trim().to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "normal" => 400.,
+        "bold" => 700.,
+        "bolder" if parent < 350. => 400.,
+        "bolder" if parent < 550. => 700.,
+        "bolder" => parent.max(900.),
+        "lighter" if parent < 550. => parent.min(100.),
+        "lighter" if parent < 750. => 400.,
+        "lighter" => 700.,
+        v if has_math_func(v) => eval_math(v, None, None)?.clamp(1., 1000.),
+        v => v
+            .parse::<f32>()
+            .ok()
+            .filter(|n| (1.0..=1000.).contains(n))?,
+    })
 }
 
 /// The `<absolute-size>` keywords, on the scale browsers converged on with `medium` = 16px.

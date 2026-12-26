@@ -27,12 +27,13 @@ impl Default for ComputedStyle {
             border_is_system: false,
             font_size: 16.0,
             font_family: None,
-            bold: false,
+            font_weight: 400.,
             italic: false,
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
             display_none: false,
             display_block: false,
             display: Display::Inline,
+            box_parent_display: Display::Inline,
             box_sizing: BoxSizing::ContentBox,
             position: Position::Static,
             float: Float::None,
@@ -48,10 +49,14 @@ impl Default for ComputedStyle {
             z_index: None,
             width: None,
             width_pct: None,
+            width_pct_offset: 0.,
+            width_ch: None,
+            margin_ch: [0.; 4],
             aspect_ratio_set: false,
             aspect_ratio: None,
             aspect_ratio_auto: false,
             height_pct: None,
+            height_pct_offset: 0.,
             height: None,
             width_authored: false,
             height_authored: false,
@@ -64,9 +69,13 @@ impl Default for ComputedStyle {
             min_height: None,
             max_height: None,
             margin: Edges::default(),
+            quirky_margin_top: false,
+            quirky_margin_bottom: false,
             margin_auto: [false; 4],
             padding: Edges::default(),
+            padding_pct: Edges::default(),
             border: Edges::default(),
+            border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
             overflow_scrollport: false,
             border_collapse: BorderCollapse::Separate,
@@ -98,9 +107,11 @@ impl Default for ComputedStyle {
             caption_side_bottom: false,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_areas: None,
             grid_column: None,
             grid_row: None,
             line_height: None,
+            line_height_ratio: None,
             line_clamp: None,
             text_transform: TextTransform::None,
             letter_spacing: 0.0,
@@ -110,6 +121,7 @@ impl Default for ComputedStyle {
             visibility: Visibility::Visible,
             list_style_type: ListStyleType::Disc,
             underline: false,
+            underline_style: Default::default(),
             line_through: false,
             overline: false,
             vertical_align: VerticalAlign::Baseline,
@@ -123,9 +135,12 @@ impl Default for ComputedStyle {
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
             transform: None,
+            transform_percent: [0.; 4],
             transform_origin: (0.5, 0.5),
             mask_image: None,
+            mask_gradient: None,
             content: None,
+            placeholder_color: None,
             before: None,
             after: None,
             color_scheme: ColorScheme::Normal,
@@ -197,6 +212,20 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Resolve the specified width before box-sizing adjustments, using the
+    /// containing block as the basis for percentages and mixed lengths.
+    pub fn resolve_width(&self, basis: f32) -> Option<f32> {
+        self.width.or_else(|| {
+            self.width_pct
+                .map(|p| (basis * p + self.width_pct_offset).max(0.))
+        })
+    }
+
+    /// Binary fallback for renderers without a variable font.
+    pub fn is_bold(&self) -> bool {
+        self.font_weight >= 600.
+    }
+
     /// Return the *computed* value of CSS property `name` (kebab-case) as the string
     /// [`getComputedStyle`](https://developer.mozilla.org/en-US/docs/Web/API/Window/getComputedStyle)
     /// would return for it, for every field this `ComputedStyle` tracks. Properties this struct does
@@ -382,6 +411,8 @@ impl ComputedStyle {
             | "text-spacing-trim" => Some("normal"),
             "tab-size" => Some("8"),
             "text-align-all" => Some("start"),
+            "object-fit" => Some("fill"),
+            "text-overflow" => Some("clip"),
             "text-indent" | "word-spacing" => Some("0px"),
             "text-wrap" | "text-wrap-mode" => Some("wrap"),
             "contain-intrinsic-width"
@@ -391,6 +422,7 @@ impl ComputedStyle {
             | "contain-intrinsic-size" => Some("none"),
             "contain" => Some("none"),
             "content-visibility" => Some("visible"),
+            "pointer-events" => Some("auto"),
             _ => None,
         };
         if let Some(value) = extra_initial {
@@ -410,6 +442,7 @@ impl ComputedStyle {
             // --- display / box model mode ---
             "display" => match self.display {
                 Display::None => "none",
+                Display::Contents => "contents",
                 Display::Block => "block",
                 Display::Inline => "inline",
                 Display::InlineBlock => "inline-block",
@@ -463,7 +496,18 @@ impl ComputedStyle {
             // Logical border colors resolve (in the default horizontal-tb / ltr writing mode) to the
             // same physical border color.
             | "border-block-start-color" | "border-block-end-color"
-            | "border-inline-start-color" | "border-inline-end-color" => rgb_str(self.border_color),
+            | "border-inline-start-color" | "border-inline-end-color" => {
+                let side = match name.as_str() {
+                    "border-right-color" | "border-inline-end-color" => 1,
+                    "border-bottom-color" | "border-block-end-color" => 2,
+                    "border-left-color" | "border-inline-start-color" => 3,
+                    _ => 0,
+                };
+                if let Some(colors) = self.border_colors {
+                    let c = colors[side];
+                    rgba_str((c.r,c.g,c.b),c.a)
+                } else {rgb_str(self.border_color)}
+            },
             // caret-color (auto) and outline-color (currentColor) resolve to the used color value.
             "caret-color" | "outline-color" => rgb_str(self.color),
             "color-scheme" => match self.color_scheme {
@@ -500,7 +544,7 @@ impl ComputedStyle {
             // --- typography ---
             "font-family" => self.font_family.clone().unwrap_or_default(),
             "font-size" => px(self.font_size),
-            "font-weight" => if self.bold { "700" } else { "400" }.to_string(),
+            "font-weight" => self.font_weight.to_string(),
             "font-style" => if self.italic { "italic" } else { "normal" }.to_string(),
             // `unicode-bidi` is not modeled beyond its initial value; report the initial keyword.
             "unicode-bidi" => "normal".to_string(),
@@ -514,8 +558,11 @@ impl ComputedStyle {
                 WritingMode::VerticalLr => "vertical-lr".to_string(),
             },
             "text-align" => match self.text_align {
+                TextAlign::Start => "start",
+                TextAlign::End => "end",
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
+                TextAlign::LegacyCenter => "-webkit-center",
                 TextAlign::Right => "right",
             }
             .to_string(),
@@ -586,6 +633,9 @@ impl ComputedStyle {
                 VerticalAlign::Baseline => "baseline",
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
+                VerticalAlign::Top => "top",
+                VerticalAlign::Middle => "middle",
+                VerticalAlign::Bottom => "bottom",
             }
             .to_string(),
 
@@ -848,6 +898,8 @@ impl ComputedStyle {
             "letter-spacing",
             "word-spacing",
             "text-indent",
+            "object-fit",
+            "text-overflow",
             "tab-size",
             "hyphens",
             "hyphenate-character",

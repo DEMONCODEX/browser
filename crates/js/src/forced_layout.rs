@@ -149,9 +149,9 @@ impl Measurer<'_> {
 }
 
 impl layout::TextMeasurer for Measurer<'_> {
-    fn text_width(&self, text: &str, px: f32, bold: bool, _family: Option<&str>) -> f32 {
+    fn text_width(&self, text: &str, px: f32, weight: f32, _family: Option<&str>) -> f32 {
         let mut w: f32 = text.chars().map(|c| self.advance(c, px)).sum();
-        if bold {
+        if weight >= 600. {
             w += text.chars().count() as f32;
         }
         w
@@ -190,23 +190,38 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             primary: crate::host_context::font(),
             fonts: font_cache(),
         };
-        let root = layout::layout_document(
+        let page = crate::host_context::page_measurer();
+        let mut root = layout::layout_document(
             doc,
             styles,
             vw as f32,
             vh as f32,
-            &measurer,
+            page.as_deref()
+                .map_or(&measurer as &dyn layout::TextMeasurer, |m| m),
             &intrinsics,
             None,
         );
+        let scroll = state.viewport_scroll_y.get();
+        if scroll != 0. {
+            let paths = layout::viewport_fixed_paths(&root, styles);
+            layout::offset_fixed_boxes(&mut root, &paths, scroll);
+        }
+        *state.hit_regions.borrow_mut() = layout::HitRegions::from_layout(&root, 1.0);
         let mut rects = state.layout_rects.borrow_mut();
+        // Synchronous layout produces unscrolled geometry.
+        state.applied_scroll.borrow_mut().clear();
         rects.clear();
+        let geometry = layout::client_rects(&root, doc, styles, 1.0);
+        *state.inline_fragments.borrow_mut() = geometry.fragments;
         rects.extend(
-            layout::node_rects(&root, doc, styles)
+            geometry
+                .bounds
                 .into_iter()
                 .map(|(id, r)| (id, (r.x, r.y, r.width, r.height))),
         );
-        state.doc_height.set(root.dimensions.border_box().height);
+        state
+            .doc_height
+            .set(layout::document_scroll_height(&root, styles));
     });
     state.rects_dom_version.set(state.dom_version.get());
 }
@@ -242,7 +257,7 @@ mod tests {
             primary: None,
             fonts: &fonts,
         };
-        assert_eq!(measurer.text_width("", 16.0, false, None), 0.0);
+        assert_eq!(measurer.text_width("", 16.0, 400., None), 0.0);
         assert_eq!(measurer.line_height(16.0, None), 16.0 * 1.3);
         assert!(fonts.primary.get().is_none());
         assert!(fonts.fallback[0].font.get().is_none());
@@ -258,7 +273,7 @@ mod tests {
             primary: Some(font),
             fonts: &fonts,
         };
-        assert_eq!(measurer.text_width("A", 16.0, false, None), expected);
+        assert_eq!(measurer.text_width("A", 16.0, 400., None), expected);
         assert!(fonts.primary.get().is_none());
         assert!(fonts.fallback[0].font.get().is_none());
     }
@@ -277,7 +292,7 @@ mod tests {
                         primary: None,
                         fonts,
                     };
-                    assert_eq!(measurer.text_width("A", 16.0, false, None), expected);
+                    assert_eq!(measurer.text_width("A", 16.0, 400., None), expected);
                 });
             }
         });

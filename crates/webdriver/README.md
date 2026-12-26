@@ -1,6 +1,6 @@
 # webdriver
 
-A **W3C WebDriver** server for our from-scratch browser engine. It is a thin protocol adapter:
+A **W3C WebDriver** server for Untitled Browser. It is a thin protocol adapter:
 it speaks the WebDriver HTTP/JSON wire protocol and drives one [`engine::Engine`] per session. It
 runs **headless** (no window) and is intended as the basis for driving WPT's `wptrunner` and
 reftests with standard WebDriver clients.
@@ -107,7 +107,7 @@ Responses are `{"value": <result>}` with HTTP 200 on success. Errors are
   the element in isolation.
 - **Form navigation** supports GET submissions, cancellation, and submitter values. POST/file
   uploads, constraint validation, and named navigation targets remain unsupported.
-- **History** preserves the live document for fragment Back/Forward. JavaScript
-  `history.pushState`/`replaceState` do not yet update the host's history entries.
+- **History** preserves the live document for fragment and History API Back/Forward.
+  WebDriver tracks `pushState` and `replaceState` and restores state within the live realm.
 - **`data:` URLs** are not supported by the `net` layer; navigate to `http(s)://`, `file://`, or
   `about:blank`.

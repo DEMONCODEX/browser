@@ -2,6 +2,13 @@ use crate::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GridAreas {
+    pub rows: usize,
+    pub columns: usize,
+    pub placements: HashMap<String, (GridPlacement, GridPlacement)>,
+}
+
 thread_local! {
     static EMPTY_VARS: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
 }
@@ -38,6 +45,8 @@ impl Edges {
 /// and how the element itself participates in its parent's flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
+    /// No principal box. Children participate in the surrounding formatting context.
+    Contents,
     None,
     Block,
     Inline,
@@ -220,8 +229,17 @@ pub enum AlignSelf {
 /// A grid track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
+    MinContent,
+    /// minmax(0, <length>)
+    Capped(f32),
+    /// minmax(<length>, <length>) with a nonzero minimum.
+    FixedRange(f32, f32),
+    /// minmax(auto, <length>)
+    AutoCapped(f32),
     Px(f32),
     Fr(f32),
+    /// minmax(<length>, <flex>)
+    MinFr(f32, f32),
     Pct(f32),
     Auto,
     AutoRepeatFill(f32),
@@ -297,6 +315,14 @@ impl WritingMode {
     }
 }
 
+/// Authored underline geometry in CSS pixels. None keeps the automatic value.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UnderlineStyle {
+    pub offset: Option<f32>,
+    pub thickness: Option<f32>,
+    pub color: Option<Rgba>,
+}
+
 /// The computed style for a single element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
@@ -356,7 +382,8 @@ pub struct ComputedStyle {
     /// The specified `font-family` list, serialized to CSSOM canonical form (quoting normalized).
     /// `None` = the UA/initial default (reported as the empty string). Inherited.
     pub font_family: Option<String>,
-    pub bold: bool,
+    /// Computed CSS weight, independent of the weights installed for the selected family.
+    pub font_weight: f32,
     pub italic: bool,
     pub text_align: TextAlign,
     /// `display: none` hides the element and its subtree. Derived from [`display`](Self::display).
@@ -366,6 +393,8 @@ pub struct ComputedStyle {
     pub display_block: bool,
     /// The full display mode. Drives layout dispatch.
     pub display: Display,
+    /// Nearest box-generating ancestor, for blockification across display:contents.
+    pub box_parent_display: Display,
     /// CSS `box-sizing`: whether `width`/`height` include padding+border. Not inherited.
     pub box_sizing: BoxSizing,
     /// CSS `visibility`. Inherited.
@@ -396,8 +425,15 @@ pub struct ComputedStyle {
     /// `width` as a fraction (`50%` → `0.5`) when specified as a percentage; resolved against the
     /// containing block's content width in layout. `None` unless `width` is a percentage.
     pub width_pct: Option<f32>,
+    /// Pixel term of a percentage-based calc() width.
+    pub width_pct_offset: f32,
+    /// Font-relative counts resolved using the selected face at layout time.
+    pub width_ch: Option<f32>,
+    pub margin_ch: [f32; 4],
     /// `height` as a fraction; resolved against the containing block's (definite) content height.
     pub height_pct: Option<f32>,
+    /// Pixel term of a percentage-based calc() height.
+    pub height_pct_offset: f32,
     /// Whether CSS explicitly supplied each size, including `auto`. Replaced elements use this to
     /// distinguish CSS `height:auto` from a missing declaration that may use the HTML attribute.
     pub width_authored: bool,
@@ -426,15 +462,23 @@ pub struct ComputedStyle {
     pub max_height: Option<SizeConstraint>,
     /// Margin thicknesses (px). Not inherited. `auto` margins resolve to 0 here; see `margin_auto`.
     pub margin: Edges,
+    /// A UA top margin eligible for suppression at the start of a quirks body.
+    pub quirky_margin_top: bool,
+    /// A default paragraph margin that can be discarded at a quirks cell's end.
+    pub quirky_margin_bottom: bool,
     /// Which margins were specified as `auto` ([top, right, bottom, left]) — needed for the layout to
     /// resolve them (centering / over-constrained boxes) and for `getComputedStyle`'s used value.
     pub margin_auto: [bool; 4],
     /// Padding thicknesses (px). Not inherited.
     pub padding: Edges,
+    /// Fractions of the containing inline size, resolved during layout.
+    pub padding_pct: Edges,
     /// Border *widths* (px). Not inherited.
     pub border: Edges,
     /// Border color (r, g, b).
     pub border_color: (u8, u8, u8),
+    /// Overrides for transparent and independently colored edges in TRBL order.
+    pub border_colors: Option<[Rgba; 4]>,
     /// Whether `overflow` (x or y) is anything other than `visible` (i.e. `hidden`/`scroll`/`auto`/
     /// `clip`). Such a box is a *scroll container* / scrollport — the containing block against which a
     /// `position: sticky` descendant's inset percentages resolve (CSSOM resolved value). Not inherited.
@@ -500,6 +544,7 @@ pub struct ComputedStyle {
 
     // --- Grid container properties ---
     pub grid_template_columns: Vec<TrackSize>,
+    pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,
 
     // --- Grid item placement ---
@@ -509,6 +554,8 @@ pub struct ComputedStyle {
     // --- Text / typography extras ---
     /// Resolved `line-height` in px (`None` = use the font metric default). Inherits.
     pub line_height: Option<f32>,
+    /// Unitless values inherit as a ratio, even through a zero-sized font.
+    pub line_height_ratio: Option<f32>,
     /// `-webkit-line-clamp` line count (`None` = unset). Truncates the box to N lines; here used so a
     /// clamped box's *last* baseline comes from its Nth line rather than its true final line.
     pub line_clamp: Option<u32>,
@@ -529,6 +576,7 @@ pub struct ComputedStyle {
     // --- Paint extras ---
     /// `text-decoration` underline flag. Inherits.
     pub underline: bool,
+    pub underline_style: UnderlineStyle,
     /// `text-decoration` line-through flag. Inherits.
     pub line_through: bool,
     /// `text-decoration` overline flag (line above the text). Inherits.
@@ -561,6 +609,8 @@ pub struct ComputedStyle {
     /// expressed in the box's local coordinate space *before* origin adjustment. `None` = identity
     /// (no transform). A paint-time remap only; does not affect layout. Not inherited.
     pub transform: Option<[f32; 6]>,
+    /// Contributions of border-box width and height to (dx, dy), in column-major order.
+    pub transform_percent: [f32; 4],
     /// `transform-origin` as fractions of the box's own size (x, y); default (0.5, 0.5). Used to
     /// pivot the `transform`. Not inherited.
     pub transform_origin: (f32, f32),
@@ -569,10 +619,14 @@ pub struct ComputedStyle {
     /// mask. When set, the painter composites the box's background/content only through the mask's
     /// opaque pixels. Not inherited.
     pub mask_image: Option<MaskImage>,
+    /// Gradient alpha mask for the element and its descendants.
+    pub mask_gradient: Option<Box<Gradient>>,
 
     /// The resolved `content` string for a generated pseudo-element box. `None` for ordinary
     /// elements and for pseudo-elements whose `content` is `none`/`normal`/unsupported (no box).
     pub content: Option<String>,
+    /// Foreground of the placeholder, independent of the field value.
+    pub placeholder_color: Option<Rgba>,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,
@@ -657,9 +711,25 @@ pub(crate) fn parse_color_scheme(val: &str) -> Option<ColorScheme> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
+    /// Legacy HTML centering also positions tables within the block.
+    LegacyCenter,
+    Start,
+    End,
     Left,
     Center,
     Right,
+}
+
+impl TextAlign {
+    /// Logical alignment inherits as a keyword. Resolve it in the direction of
+    /// the block formatting the line, which can differ from its parent's.
+    pub fn resolve(self, direction: Direction) -> Self {
+        match (self, direction) {
+            (Self::Start, Direction::Ltr) | (Self::End, Direction::Rtl) => Self::Left,
+            (Self::Start, Direction::Rtl) | (Self::End, Direction::Ltr) => Self::Right,
+            _ => self,
+        }
+    }
 }
 
 /// CSS `border-collapse`. `Separate` (default) keeps the classic spaced/double-bordered model;
@@ -672,14 +742,16 @@ pub enum BorderCollapse {
     Collapse,
 }
 
-/// `vertical-align` for inline-level content. Only the `sub`/`super` keywords (subscript /
-/// superscript) are modeled; everything else is treated as `Baseline`.
+/// Vertical alignment for inline runs and table cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalAlign {
     #[default]
     Baseline,
     Sub,
     Super,
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// An RGBA color used by gradients and shadows (where alpha is significant, unlike the opaque
@@ -703,8 +775,8 @@ pub struct GradientStop {
     pub px: f32,
 }
 
-/// A `background-image` gradient. Simplifications: `radial-gradient` is always a centered circle
-/// whose radius is the box's half-diagonal (size keywords and `at <position>` are ignored);
+/// A `background-image` gradient. Explicit percentage ellipses use box-relative radii and centers.
+/// Other radial sizes fall back to a centered circle;
 /// `repeating-linear-gradient` is treated as a plain `linear-gradient`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Gradient {
@@ -714,8 +786,11 @@ pub enum Gradient {
         angle_deg: f32,
         stops: Vec<GradientStop>,
     },
-    /// A radial gradient (centered circle, half-diagonal radius). Stops sorted by `pos`.
-    Radial { stops: Vec<GradientStop> },
+    /// Fractions of box width and height for the radii and center, respectively.
+    Radial {
+        stops: Vec<GradientStop>,
+        ellipse: Option<([f32; 2], [f32; 2])>,
+    },
 }
 
 /// How a `mask-image` is scaled to the box. Parsed from the `/ <size>` part of the `mask`
@@ -756,6 +831,8 @@ pub enum BgLen {
     Px(f32),
     /// Percentage as a fraction (0.5 = 50%).
     Pct(f32),
+    /// Percentage fraction plus a CSS pixel offset.
+    Calc(f32, f32),
 }
 
 /// `background-size`.

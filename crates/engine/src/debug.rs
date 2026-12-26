@@ -23,6 +23,11 @@ impl Engine {
         }
     }
 
+    /// First viewport-relative client rect of a WebDriver element in CSS pixels.
+    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+        self.session.as_ref()?.webdriver_first_rect(handle)
+    }
+
     /// Devtools console REPL: evaluate `code` in the live page's JS context, adopt any DOM
     /// changes, and return the result (or error) as a display string. No-op if no live session.
     pub fn console_eval(&mut self, code: &str) -> String {
@@ -30,7 +35,16 @@ impl Engine {
             Some(s) => s,
             None => return "(no live page)".to_string(),
         };
-        let (display, mut snapshot, console) = session.repl_eval(code);
+        let (display, snapshot, console) = session.repl_eval(code);
+        self.adopt_session_result(snapshot, console);
+        display
+    }
+
+    pub(crate) fn adopt_session_result(
+        &mut self,
+        mut snapshot: dom::Document,
+        console: Vec<String>,
+    ) {
         snapshot.prune_invalid();
         if let LoadState::Loaded {
             doc, console: c, ..
@@ -38,16 +52,15 @@ impl Engine {
         {
             *doc = Some(snapshot);
             c.extend(console);
-            self.layout_cache = None; // the eval may have mutated the DOM
+            self.layout_cache = None; // listeners may have mutated the DOM
         }
         if self.has_frame_content() {
             self.render();
         }
-        display
     }
 
     /// Network activity for the current navigation, as a JSON array (for the devtools Network tab):
-    /// `[{"method","url","status","ok","ms","size","type"}, ...]`.
+    /// Failed requests include an additional `error` category such as `dns` or `connection`.
     pub fn network_log_json(&self) -> String {
         let mut s = String::from("[");
         for (i, e) in net::network_log().iter().enumerate() {
@@ -55,7 +68,7 @@ impl Engine {
                 s.push(',');
             }
             s.push_str(&format!(
-                "{{\"method\":{},\"url\":{},\"status\":{},\"ok\":{},\"ms\":{},\"size\":{},\"type\":{}}}",
+                "{{\"method\":{},\"url\":{},\"status\":{},\"ok\":{},\"ms\":{},\"size\":{},\"type\":{}",
                 json_str(&e.method),
                 json_str(&e.url),
                 e.status,
@@ -64,6 +77,11 @@ impl Engine {
                 e.size,
                 json_str(&e.content_type),
             ));
+            if let Some(category) = e.error {
+                s.push_str(",\"error\":");
+                s.push_str(&json_str(category));
+            }
+            s.push('}');
         }
         s.push(']');
         s
@@ -159,8 +177,7 @@ impl Engine {
             }
             _ => None,
         };
-        self.focused_node = found;
-        found.is_some()
+        found.is_some_and(|node| self.focus_text_field(node.0))
     }
 
     /// Test-only: the value of attribute `name` on the live document's `<body>`.

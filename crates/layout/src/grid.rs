@@ -5,10 +5,46 @@ use std::collections::HashMap;
 // Grid layout (basic explicit-track, row-major placement)
 // ---------------------------------------------------------------------------------------------
 
+/// Resolve a specified width or auto-margin shrink-to-fit width into a content
+/// width. Use the same conversion for row measurement and final placement.
+fn grid_item_width(
+    child: &mut LayoutBox,
+    cs: &style::ComputedStyle,
+    w: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    let auto_margin = cs.margin_auto[1] || cs.margin_auto[3];
+    let d = &child.dimensions;
+    let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+    let width = if let Some(width) = resolved_width(child, styles, w) {
+        if cs.box_sizing == style::BoxSizing::BorderBox {
+            width - edges
+        } else {
+            width
+        }
+    } else if auto_margin {
+        let left = if cs.margin_auto[3] { 0. } else { d.margin.left };
+        let right = if cs.margin_auto[1] {
+            0.
+        } else {
+            d.margin.right
+        };
+        intrinsic_width(child, styles, measurer).min(w - left - right) - edges
+    } else {
+        return None;
+    };
+    let cw = clamp_width(child, width.max(0.), w, styles);
+    if auto_margin {
+        resolve_block_margins(child, styles, w, cw, true);
+    }
+    Some(cw)
+}
+
 /// Lay out the grid items of `boxx`. Resolves `grid-template-columns`/`rows` into pixel tracks,
 /// places items row-major into cells (honoring explicit `grid-column`/`grid-row` start lines and
 /// spans where parsed), applies gaps, and positions each item's content within its cell.
-/// Unsupported: named areas, auto-flow `dense`, implicit-track sizing beyond an equal share.
+/// Unsupported: auto-flow `dense`, implicit-track sizing beyond an equal share.
 pub(crate) fn layout_grid(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -38,16 +74,22 @@ pub(crate) fn layout_grid(
             items.len(),
         )
     };
+    if let Some(areas) = &cs.grid_areas {
+        col_tracks.resize(col_tracks.len().max(areas.columns), style::TrackSize::Auto);
+    }
     let explicit_cols = col_tracks.len().max(1);
     let mut num_cols = explicit_cols;
 
     // Determine number of rows: explicit rows, else enough to fit all items row-major.
-    let explicit_rows = expand_auto_repeat_tracks(
+    let mut explicit_rows = expand_auto_repeat_tracks(
         &cs.grid_template_rows,
         content.height,
         cs.row_gap,
         items.len(),
     );
+    if let Some(areas) = &cs.grid_areas {
+        explicit_rows.resize(explicit_rows.len().max(areas.rows), style::TrackSize::Auto);
+    }
     let num_rows = if !explicit_rows.is_empty() {
         explicit_rows.len()
     } else {
@@ -178,7 +220,35 @@ pub(crate) fn layout_grid(
 
     // Size newly created implicit columns using the existing Auto track policy.
     col_tracks.resize(num_cols, style::TrackSize::Auto);
-    let col_widths = resolve_tracks(&col_tracks, content.width, cs.column_gap, num_cols);
+    // Resolve single-column contributions before sharing space with other tracks.
+    let mut minima = vec![0.; num_cols];
+    for (col, track) in col_tracks.iter_mut().enumerate() {
+        if !matches!(
+            track,
+            style::TrackSize::MinContent | style::TrackSize::AutoCapped(_)
+        ) {
+            continue;
+        }
+        let mut width = 0f32;
+        for item in placed.iter().filter(|p| p.col == col && p.col_span == 1) {
+            let child = &boxx.children[item.idx];
+            let margin = child.dimensions.margin;
+            let contribution = if explicit_width(child, styles).is_some()
+                || matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_))
+            {
+                intrinsic_width(child, styles, measurer)
+            } else {
+                crate::table::cell_min_content_width(child, styles, measurer)
+            };
+            width = width.max(contribution + margin.left + margin.right);
+        }
+        if let style::TrackSize::AutoCapped(limit) = track {
+            minima[col] = width.min(*limit);
+        } else {
+            *track = style::TrackSize::Px(width);
+        }
+    }
+    let col_widths = resolve_tracks(&col_tracks, content.width, cs.column_gap, &minima);
     // Placement phase order must not change painting/source order.
     placed.sort_by_key(|p| p.idx);
 
@@ -219,9 +289,14 @@ pub(crate) fn layout_grid(
         let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
-        let cw = ccs.width.unwrap_or((w - edges_h).max(0.0));
+        let cw =
+            grid_item_width(child, &ccs, w, styles, measurer).unwrap_or((w - edges_h).max(0.0));
         child.dimensions.content.width = cw;
-        let laid = layout_flex_item_contents(child, ctx, styles, measurer);
+        let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+            child.dimensions.content.height
+        } else {
+            layout_flex_item_contents(child, ctx, styles, measurer)
+        };
         measured_h[p.idx] = laid;
         let mb_top = child.dimensions.margin_box().y;
         first_bl[p.idx] = crate::flex::nth_line_baseline(child, 1, styles).map(|x| x - mb_top);
@@ -233,8 +308,8 @@ pub(crate) fn layout_grid(
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
     // set, else the tallest measured item (margin-box) in that row.
     let container_h = explicit_height(boxx, styles);
-    let placed_rows: Vec<(usize, usize)> = placed.iter().map(|p| (p.row, p.idx)).collect();
-    let row_heights = resolve_row_heights(
+    let placed_rows: Vec<_> = placed.iter().map(|p| (p.row, p.row_span, p.idx)).collect();
+    let mut row_heights = resolve_row_heights(
         &row_tmpl,
         container_h,
         cs.row_gap,
@@ -246,22 +321,30 @@ pub(crate) fn layout_grid(
         &measured_h,
     );
 
+    // Under normal alignment, auto tracks share any remaining block space.
+    if let Some(height) =
+        container_h.filter(|_| matches!(cs.align_content_css.as_str(), "normal" | "stretch"))
+    {
+        let auto = row_tmpl
+            .iter()
+            .filter(|t| matches!(t, style::TrackSize::Auto))
+            .count();
+        if auto > 0 {
+            let spare = (height
+                - row_heights.iter().sum::<f32>()
+                - cs.row_gap * used_rows.saturating_sub(1) as f32)
+                .max(0.);
+            for (track, size) in row_tmpl.iter().zip(row_heights.iter_mut()) {
+                if matches!(track, style::TrackSize::Auto) {
+                    *size += spare / auto as f32;
+                }
+            }
+        }
+    }
     let mut row_y = vec![0.0f32; used_rows + 1];
     for r in 0..used_rows {
         row_y[r + 1] = row_y[r] + row_heights[r] + if r + 1 < used_rows { cs.row_gap } else { 0.0 };
     }
-
-    boxx.grid_geometry = Some(GridGeometry {
-        column_lines: match cs.direction {
-            style::Direction::Ltr => col_x.iter().map(|x| content.x + *x).collect(),
-            style::Direction::Rtl => col_x
-                .iter()
-                .map(|x| content.x + content.width - *x)
-                .collect(),
-        },
-        row_lines: row_y.iter().map(|y| content.y + *y).collect(),
-        direction: cs.direction,
-    });
 
     // Cross-axis (`align-items`/`align-self`) baseline references per row: the deepest first-line
     // ascent for `baseline` groups, and the deepest descent (margin box below the last baseline) for
@@ -322,19 +405,33 @@ pub(crate) fn layout_grid(
 
         let child = &mut boxx.children[p.idx];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
+        let item_width = grid_item_width(child, &ccs, w, styles, measurer);
         let m = child.dimensions.margin;
         let b = child.dimensions.border;
         let pad = child.dimensions.padding;
         let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
-        let cw = ccs.width.unwrap_or((w - edges_h).max(0.0));
+        let available = (w - edges_h).max(0.);
+        let center = !ccs.margin_auto[1] && !ccs.margin_auto[3] && cs.justify_items == "center";
+        let cw = item_width.unwrap_or_else(|| {
+            if center {
+                intrinsic_width(child, styles, measurer).min(available)
+            } else {
+                available
+            }
+        });
+        let inline_off = if center { (available - cw) * 0.5 } else { 0. };
         let r = p.row.min(used_rows);
         // Cross-axis size + offset (margin-box top within the cell) per `align-items`/`align-self`.
         // Stretch fills the row; everything else uses the content height and is positioned.
+        let item_height = |height: f32| clamp_height(child, height, h, styles);
         let (ch, cross_off) = match resolved_align[p.idx] {
-            style::AlignSelf::Stretch => (ccs.height.unwrap_or((h - edges_v).max(0.0)), 0.0),
+            style::AlignSelf::Stretch => (
+                item_height(ccs.height.unwrap_or((h - edges_v).max(0.0))),
+                0.0,
+            ),
             align => {
-                let item_ch = ccs.height.unwrap_or(measured_h[p.idx]);
+                let item_ch = item_height(ccs.height.unwrap_or(measured_h[p.idx]));
                 let item_mbh = item_ch + edges_v;
                 let off = match align {
                     style::AlignSelf::FlexEnd => (h - item_mbh).max(0.0),
@@ -350,7 +447,7 @@ pub(crate) fn layout_grid(
                 (item_ch, off)
             }
         };
-        let cx = cell_x + m.left + b.left + pad.left;
+        let cx = cell_x + inline_off + m.left + b.left + pad.left;
         let cy = cell_y + cross_off + m.top + b.top + pad.top;
         child.dimensions.content = Rect {
             x: cx,
@@ -363,6 +460,19 @@ pub(crate) fn layout_grid(
 
     let total_h: f32 =
         row_heights.iter().sum::<f32>() + cs.row_gap * (used_rows.saturating_sub(1) as f32);
+    boxx.grid_geometry = Some(GridGeometry {
+        tracks: [col_widths, row_heights],
+        column_lines: match cs.direction {
+            style::Direction::Ltr => col_x.iter().map(|x| content.x + *x).collect(),
+            style::Direction::Rtl => col_x
+                .iter()
+                .map(|x| content.x + content.width - *x)
+                .collect(),
+        },
+        row_lines: row_y.iter().map(|y| content.y + *y).collect(),
+        direction: cs.direction,
+    });
+
     container_h.unwrap_or(total_h)
 }
 
@@ -395,30 +505,68 @@ fn expand_auto_repeat_tracks(
     expanded
 }
 
-/// Resolve a track list into pixel widths within `avail`, accounting for `gap` between tracks.
-pub(crate) fn resolve_tracks(
-    tracks: &[style::TrackSize],
+/// Without a box tree, approximate intrinsic tracks as auto and use zero content minima.
+pub fn resolve_unmeasured_grid_tracks(
+    mut tracks: Vec<style::TrackSize>,
     avail: f32,
     gap: f32,
-    num: usize,
 ) -> Vec<f32> {
-    let total_gap = gap * (num.saturating_sub(1) as f32);
+    for t in &mut tracks {
+        if *t == style::TrackSize::MinContent {
+            *t = style::TrackSize::Auto;
+        }
+    }
+    resolve_tracks(&tracks, avail, gap, &vec![0.; tracks.len()])
+}
+
+/// Resolve a track list into pixel sizes within `avail`, accounting for `gap` between tracks.
+fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f32]) -> Vec<f32> {
+    let total_gap = gap * (minima.len().saturating_sub(1) as f32);
     let space = (avail - total_gap).max(0.0);
     // Fixed (px + pct) consume space first; fr share the remainder; auto gets equal share of
     // whatever's left after fixed (treated like 1fr if any fr present, else equal split).
     let mut fixed = 0.0f32;
     let mut fr_total = 0.0f32;
     let mut auto_count = 0usize;
-    for t in tracks {
+    let mut caps = Vec::new();
+    let mut floors = Vec::new();
+    for (i, t) in tracks.iter().enumerate() {
         match t {
             style::TrackSize::Px(v) => fixed += v,
             style::TrackSize::Pct(p) => fixed += space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_total += f,
+            style::TrackSize::MinFr(min, f) => {
+                fixed += min;
+                if *f > 0. {
+                    fr_total += f;
+                    floors.push((*min, *f));
+                }
+            }
+            style::TrackSize::Capped(limit) => caps.push(*limit),
+            style::TrackSize::FixedRange(min, max) => {
+                fixed += min;
+                caps.push(max - min);
+            }
+            style::TrackSize::AutoCapped(limit) => {
+                // Reserve the automatic minimum before distributing growth.
+                let base = minima[i].min(*limit);
+                fixed += base;
+                caps.push(*limit - base);
+            }
+            style::TrackSize::MinContent => unreachable!("resolved during placement"),
             style::TrackSize::Auto => auto_count += 1,
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => {}
         }
     }
-    let remaining = (space - fixed).max(0.0);
+    let mut remaining = (space - fixed).max(0.0);
+    // Maximize bounded tracks evenly. Freeze smaller limits first and
+    // redistribute unused space before expanding fractional tracks.
+    caps.sort_by(f32::total_cmp);
+    let mut share = 0.;
+    for (i, limit) in caps.iter().enumerate() {
+        share = remaining / (caps.len() - i) as f32;
+        remaining = (remaining - share.min(*limit)).max(0.);
+    }
     // Auto tracks take an equal share of remaining if no fr; if fr present, auto → 0 (min-content
     // approximated as 0 for simplicity).
     let auto_each = if fr_total == 0.0 && auto_count > 0 {
@@ -426,18 +574,30 @@ pub(crate) fn resolve_tracks(
     } else {
         0.0
     };
-    let fr_unit = if fr_total > 0.0 {
-        let after_auto = (remaining - auto_each * auto_count as f32).max(0.0);
-        after_auto / fr_total
-    } else {
-        0.0
-    };
+    // Add the reserved minima back for proportional distribution. Freeze
+    // tracks whose share would be smaller than their floor, largest ratio first.
+    let mut flexible = remaining + floors.iter().map(|(min, _)| min).sum::<f32>();
+    floors.sort_by(|(a, x), (b, y)| (b / y).total_cmp(&(a / x)));
+    for (min, factor) in floors {
+        if flexible / fr_total.max(1.) * factor >= min {
+            break;
+        }
+        flexible = (flexible - min).max(0.);
+        fr_total -= factor;
+    }
+    let fr_unit = flexible / fr_total.max(1.);
     tracks
         .iter()
-        .map(|t| match t {
+        .enumerate()
+        .map(|(i, t)| match t {
             style::TrackSize::Px(v) => *v,
+            style::TrackSize::AutoCapped(limit) => (minima[i] + share).min(*limit),
             style::TrackSize::Pct(p) => space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_unit * f,
+            style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
+            style::TrackSize::Capped(limit) => share.min(*limit),
+            style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
+            style::TrackSize::MinContent => unreachable!("resolved during placement"),
             style::TrackSize::Auto => auto_each,
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
         })
@@ -452,18 +612,19 @@ pub(crate) fn resolve_row_heights(
     container_h: Option<f32>,
     gap: f32,
     num: usize,
-    placed: &[(usize, usize)], // (row, child_index)
+    placed: &[(usize, usize, usize)], // (row, span, child_index)
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     measured_h: &[f32], // per-child laid-out content height (0 if not measured)
 ) -> Vec<f32> {
-    // Content estimate per row: max item content height among items starting in that row. Use the
+    // Establish track sizes from single-row contributions first. Use the
     // greater of the single-line intrinsic estimate and the actually-laid-out height (which
     // accounts for wrapped text and nested flex/grid/block subtrees), plus the item's own vertical
     // box edges, so the row track is tall enough to contain its items.
     let mut content_rows = vec![0.0f32; num];
-    for &(r, idx) in placed {
+    let mut spanning = Vec::new();
+    for &(r, span, idx) in placed {
         if r < num {
             let child = &boxx.children[idx];
             let est = intrinsic_cross_height(child, styles, measurer);
@@ -472,43 +633,74 @@ pub(crate) fn resolve_row_heights(
             let p = child.dimensions.padding;
             let v_edges = m.top + m.bottom + b.top + b.bottom + p.top + p.bottom;
             let measured = measured_h.get(idx).copied().unwrap_or(0.0) + v_edges;
-            let h = est.max(measured);
-            content_rows[r] = content_rows[r].max(h);
+            let h = if let Some(style::SizeConstraint::Px(limit)) =
+                style_of(child, styles).and_then(|cs| cs.max_height)
+            {
+                est.max(measured).min(limit + v_edges)
+            } else {
+                est.max(measured)
+            };
+            let span = span.min(num - r);
+            if span > 1 {
+                spanning.push((span, r, h));
+            } else {
+                content_rows[r] = content_rows[r].max(h);
+            }
+        }
+    }
+
+    // Only the deficit across a span contributes extra height. Fixed tracks
+    // and gutters already take up space. Prefer growing flexible rows when
+    // present so a sidebar cannot stretch a heading above a long article.
+    let track_space = container_h.map(|h| (h - gap * num.saturating_sub(1) as f32).max(0.));
+    spanning.sort_by_key(|&(span, _, _)| span);
+    for (span, start, height) in spanning {
+        use style::TrackSize::*;
+        let range = start..start + span;
+        let rows = &tracks[range.clone()];
+        let sizes = &mut content_rows[range];
+        let flex = rows
+            .iter()
+            .any(|t| matches!(t, Fr(f) | MinFr(_, f) if *f > 0.));
+        if flex && container_h.is_some() {
+            // The definite-size solver assigns the remaining space to fr rows.
+            continue;
+        }
+        let mut deficit = height - gap * (span - 1) as f32;
+        let weight = |track: &style::TrackSize| match track {
+            Fr(f) | MinFr(_, f) if flex => f.max(0.),
+            Auto | MinContent if !flex => 1.,
+            Pct(_) if !flex && container_h.is_none() => 1.,
+            _ => 0.,
+        };
+        let mut total = 0.;
+        for (track, size) in rows.iter().zip(sizes.iter()) {
+            deficit -= match track {
+                Px(px) | Capped(px) | FixedRange(_, px) | AutoCapped(px) => *px,
+                Pct(p) => track_space.map_or(*size, |space| space * p / 100.),
+                _ => *size,
+            };
+            total += weight(track);
+        }
+        if deficit > 0. && total > 0. {
+            for (track, size) in rows.iter().zip(sizes) {
+                *size += deficit * weight(track) / total;
+            }
         }
     }
 
     if let Some(ch) = container_h {
-        // Resolve px/pct/fr against ch; auto → content estimate.
-        let total_gap = gap * (num.saturating_sub(1) as f32);
-        let space = (ch - total_gap).max(0.0);
-        let mut fixed = 0.0f32;
-        let mut fr_total = 0.0f32;
-        for (i, t) in tracks.iter().enumerate() {
-            match t {
-                style::TrackSize::Px(v) => fixed += v,
-                style::TrackSize::Pct(p) => fixed += space * (p / 100.0),
-                style::TrackSize::Fr(f) => fr_total += f,
-                style::TrackSize::Auto => fixed += content_rows[i],
-                style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => {}
-            }
-        }
-        let remaining = (space - fixed).max(0.0);
-        let fr_unit = if fr_total > 0.0 {
-            remaining / fr_total
-        } else {
-            0.0
-        };
-        tracks
+        let measured: Vec<_> = tracks
             .iter()
             .enumerate()
             .map(|(i, t)| match t {
-                style::TrackSize::Px(v) => *v,
-                style::TrackSize::Pct(p) => space * (p / 100.0),
-                style::TrackSize::Fr(f) => fr_unit * f,
-                style::TrackSize::Auto => content_rows[i],
-                style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
+                style::TrackSize::Auto | style::TrackSize::MinContent => {
+                    style::TrackSize::Px(content_rows[i])
+                }
+                other => *other,
             })
-            .collect()
+            .collect();
+        resolve_tracks(&measured, ch, gap, &content_rows)
     } else {
         // No container height: px/pct(→0) fixed, fr→content estimate, auto→content estimate.
         tracks
@@ -518,7 +710,11 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Px(v) => *v,
                 style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) => content_rows[i],
-                style::TrackSize::Auto => content_rows[i],
+                style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
+                style::TrackSize::Capped(limit)
+                | style::TrackSize::AutoCapped(limit)
+                | style::TrackSize::FixedRange(_, limit) => *limit,
+                style::TrackSize::Auto | style::TrackSize::MinContent => content_rows[i],
                 style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
             })
             .collect()
@@ -643,4 +839,64 @@ pub(crate) fn abspos_grid_containing_block(
         width: (right - left).max(0.0),
         height: (bottom - top).max(0.0),
     })
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::resolve_tracks;
+    use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn fractional_minima_reserve_space_before_caps_and_freeze_when_needed() {
+        use style::TrackSize::MinFr;
+        let tracks = [MinFr(150., 1.), Capped(704.), MinFr(150., 1.)];
+        assert_eq!(
+            resolve_tracks(&tracks, 1214., 16., &[0.; 3]),
+            [239., 704., 239.]
+        );
+        assert_eq!(
+            resolve_tracks(&tracks, 900., 16., &[0.; 3]),
+            [150., 568., 150.]
+        );
+        let tracks = [MinFr(125., 1.), Fr(2.), MinFr(40., 0.)];
+        assert_eq!(
+            resolve_tracks(&tracks, 310., 0., &[0.; 3]),
+            [125., 145., 40.]
+        );
+        assert_eq!(resolve_tracks(&tracks, 80., 0., &[0.; 3]), [125., 0., 40.]);
+    }
+
+    #[test]
+    fn fixed_ranges_reserve_their_minimum_before_growing() {
+        use style::TrackSize::{FixedRange, Px};
+        let tracks = [Fr(1.), Px(190.), FixedRange(500., 762.), Fr(1.)];
+        for (available, side, article) in [(1280., 149., 762.), (900., 0., 680.), (600., 0., 500.)]
+        {
+            assert_eq!(
+                resolve_tracks(&tracks, available, 10., &[0.; 4]),
+                [side, 190., article, side]
+            );
+        }
+    }
+
+    #[test]
+    fn capped_tracks_start_at_their_automatic_minimum() {
+        let tracks = [AutoCapped(200.), Capped(200.), Fr(1.)];
+        let minima = [80., 0., 0.];
+        assert_eq!(resolve_tracks(&tracks, 120., 0., &minima), [100., 20., 0.]);
+        assert_eq!(resolve_tracks(&tracks, 60., 0., &minima), [80., 0., 0.]);
+    }
+
+    #[test]
+    fn smaller_caps_free_space_for_larger_tracks_before_fractional_growth() {
+        let tracks = [Capped(300.), Capped(50.), Fr(1.)];
+        assert_eq!(
+            resolve_tracks(&tracks, 270., 10., &[0.; 3]),
+            [200., 50., 0.]
+        );
+        assert_eq!(
+            resolve_tracks(&tracks, 420., 10., &[0.; 3]),
+            [300., 50., 50.]
+        );
+    }
 }

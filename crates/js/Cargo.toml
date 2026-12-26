@@ -10,8 +10,13 @@ default = ["backend-lumen"]
 backend-lumen = []
 
 [dependencies]
+re_mp4 = "0.6.0"
+quick-xml = "0.41"
+browser-identity = { path = "../identity" }
 # Kept behind this crate's runtime and DOM boundary.
-lumen = { path = "../../vendor/lumen", features = ["embed"] }
+lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.15", features = ["embed"] }
+lumen-host = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.15" }
+lumen-web = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.15" }
 # The real DOM, so page scripts can read and mutate the live document tree.
 dom = { path = "../dom" }
 # The cascade + CSS parser, so `getComputedStyle` can compute real values in-Session (the JS runs
@@ -29,6 +34,17 @@ layout = { path = "../layout" }
 fontdue = "0.9"
 # OS cryptographic randomness on Windows, Linux, and macOS, behind our host primitive.
 getrandom = "0.4"
+# Preserve insertion order when saving and restoring Web Storage buckets.
+indexmap = { version = "2", features = ["serde"] }
+serde_json = "1"
+# Web Crypto algorithms stay behind the webcrypto module.
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["alloc", "zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+zeroize = "1"
 # HTML parsing, so the `innerHTML` setter can build real child nodes from markup.
 html = { path = "../html" }
 # The software canvas 2D rasterizer (a leaf crate, no internal deps), so OffscreenCanvas can

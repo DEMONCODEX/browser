@@ -8,32 +8,62 @@ pub(crate) struct FontMeasurer<'a> {
     pub(crate) faces: &'a std::collections::HashMap<String, SystemFont>,
 }
 
-impl<'a> FontMeasurer<'a> {
-    /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
-    /// names a loaded `@font-face` web font, else the system font. Delegates to [`Fonts::pick`] so
-    /// layout MEASURES a run with the exact face the painter later DRAWS it with.
-    pub(crate) fn pick(&self, family: Option<&str>) -> &'a dyn paint::GlyphRasterizer {
+impl layout::TextMeasurer for FontMeasurer<'_> {
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        let font = Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .pick(family, weight);
+        // Synthetic bold overpaints the same run at an offset. It changes ink
+        // bounds, not advances. Real weight axes are handled by the font.
+        font.shape_run(text, px, weight, 0., None)
+            .unwrap_or_else(|| {
+                let mut prev = None;
+                let mut width = 0.;
+                for ch in text.chars() {
+                    if let Some(left) = prev {
+                        width += font.kerning(left, ch, px);
+                    }
+                    width += font.advance(ch, px);
+                    prev = Some(ch);
+                }
+                width
+            })
+    }
+
+    fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
         Fonts {
             system: self.font,
             faces: self.faces,
         }
-        .pick(family)
+        .web_face(family)
+        .unwrap_or(self.font)
+        .normal_line_height(px)
     }
 }
 
-impl layout::TextMeasurer for FontMeasurer<'_> {
-    fn text_width(&self, text: &str, px: f32, bold: bool, family: Option<&str>) -> f32 {
-        let font = self.pick(family);
-        let mut w: f32 = text.chars().map(|ch| font.advance(ch, px)).sum();
-        if bold {
-            // Faux-bold draws each glyph twice with a 1px offset, widening the run by ~1px/glyph.
-            w += text.chars().count() as f32;
+/// Immutable font handles for the script worker, shared without borrowing the engine.
+pub(crate) struct PageMeasurer {
+    pub(crate) font: SystemFont,
+    pub(crate) faces: HashMap<String, SystemFont>,
+}
+
+impl layout::TextMeasurer for PageMeasurer {
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
         }
-        w
+        .text_width(text, px, weight, family)
     }
 
-    fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
-        px * 1.3
+    fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .line_height(px, family)
     }
 }
 
@@ -42,27 +72,35 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
 /// searched first in reverse paint order so the deepest / topmost box wins; a box's own border box is
 /// its hit area.
 pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<dom::NodeId> {
+    deepest_box_at(b, x, y)?.node
+}
+
+pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&layout::LayoutBox> {
+    let target = b
+        .node
+        .filter(|_| b.style.accepts_pointer_events())
+        .map(|_| b);
     // A clipping box prevents descendants outside its padding box from receiving pointer input.
     if b.style.clips_overflow {
         let r = b.dimensions.padding_box();
         if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
             let own = b.dimensions.border_box();
             return (x >= own.x && x < own.x + own.width && y >= own.y && y < own.y + own.height)
-                .then_some(b.node)
+                .then_some(target)
                 .flatten();
         }
     }
     // The painter draws later siblings on top. Hit-test that same stack from front to back,
     // matching DOM elementFromPoint and allowing an overlapping button to receive its click.
     for c in b.children.iter().rev() {
-        if let Some(n) = deepest_node_at(c, x, y) {
+        if let Some(n) = deepest_box_at(c, x, y) {
             return Some(n);
         }
     }
     let r = b.dimensions.border_box();
     let inside = x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
     if inside {
-        b.node
+        target
     } else {
         None
     }
@@ -78,7 +116,7 @@ pub(crate) fn translate_scroll_descendants(
 ) -> bool {
     if b.node == Some(node) {
         for child in &mut b.children {
-            translate_layout_subtree(child, dx, dy);
+            layout::translate_layout_subtree(child, dx, dy);
         }
         return true;
     }
@@ -88,22 +126,6 @@ pub(crate) fn translate_scroll_descendants(
         }
     }
     false
-}
-
-fn translate_layout_subtree(b: &mut layout::LayoutBox, dx: f32, dy: f32) {
-    b.dimensions.content.x += dx;
-    b.dimensions.content.y += dy;
-    if let Some(grid) = &mut b.grid_geometry {
-        for x in &mut grid.column_lines {
-            *x += dx;
-        }
-        for y in &mut grid.row_lines {
-            *y += dy;
-        }
-    }
-    for child in &mut b.children {
-        translate_layout_subtree(child, dx, dy);
-    }
 }
 
 /// Collect the descendant `<option>` ids of a `<select>` depth-first (including those nested in
@@ -514,15 +536,26 @@ pub(crate) fn collect_used_insets(b: &layout::LayoutBox, out: &mut HashMap<usize
     }
 }
 
-/// Like `collect_used_insets`, but for each box's resolved margins `[top, right, bottom, left]`
-/// (device px). Pushed to the JS Session so `getComputedStyle(el).margin*` reports the used value
-/// (e.g. an `auto` margin resolved to a centering offset).
-pub(crate) fn collect_used_margins(b: &layout::LayoutBox, out: &mut HashMap<usize, [f32; 4]>) {
+/// Gather used margins and measured grid tracks for CSSOM in one traversal.
+pub(crate) fn collect_used_geometry(
+    b: &layout::LayoutBox,
+    out: &mut HashMap<usize, [f32; 4]>,
+    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
+    inv: f32,
+) {
+    if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
+        tracks.insert(
+            node.0,
+            grid.tracks
+                .each_ref()
+                .map(|axis| axis.iter().map(|size| size * inv).collect()),
+        );
+    }
     if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
         out.entry(node.0).or_insert(margins);
     }
     for c in &b.children {
-        collect_used_margins(c, out);
+        collect_used_geometry(c, out, tracks, inv);
     }
 }
 
@@ -533,28 +566,19 @@ pub(crate) fn collect_used_margins(b: &layout::LayoutBox, out: &mut HashMap<usiz
 /// see real geometry rather than 0/null. The engine recomputes the authoritative layout after
 /// scripts/external CSS load and re-pushes; this is the best-effort first frame using whatever
 /// stylesheets/images are available at parse time. Returns
-/// `(rects, naturals, insets, scroll_y_css, doc_height_css)` in the exact shape `set_layout_rects`
-/// expects (CSS px). `None` when there's no font (then nothing is seeded).
-#[allow(clippy::type_complexity)]
+/// a snapshot in CSS pixels, or None if the font is unavailable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_initial_rects(
     doc: &dom::Document,
     styles: &[css::Stylesheet],
-    images: &HashMap<dom::NodeId, DecodedImage>,
+    images: &PageImages,
     font: Option<&SystemFont>,
     faces: &HashMap<String, SystemFont>,
     vp_w: u32,
     vp_h: u32,
     scale: f32,
     is_dark: bool,
-) -> Option<(
-    Vec<(usize, f32, f32, f32, f32)>,
-    Vec<(usize, f32, f32)>,
-    Vec<(usize, f32, f32, f32, f32)>,
-    Vec<(usize, f32, f32, f32, f32)>,
-    f32,
-    f32,
-)> {
+) -> Option<js::LayoutSnapshot> {
     let font = font?;
     style::set_viewport_metrics(vp_w as f32, vp_h as f32, scale);
     style::set_interaction_state(None, None);
@@ -570,21 +594,20 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
-    collect_svg_intrinsics(doc, &mut intrinsic_sizes);
     let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
     let mut root =
         layout::layout_document(doc, &computed, vw, vh, &measurer, &intrinsic_sizes, None);
     // CSS px → device px, matching `ensure_layout`. `collect_node_rects` below then yields device px,
     // which the `inv` (1/scale) factor converts back to the CSS px the JS session stores.
     scale_layout_tree(&mut root, scale);
-    let content_h = root.dimensions.margin_box().height;
+    let content_h = layout::document_scroll_height(&root, &computed);
 
-    let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
-    rects.extend(layout::node_rects(&root, doc, &computed));
     let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
-    let rect_list: Vec<(usize, f32, f32, f32, f32)> = rects
+    let geometry = layout::client_rects(&root, doc, &computed, inv);
+    let rect_list: Vec<(usize, f32, f32, f32, f32)> = geometry
+        .bounds
         .iter()
-        .map(|(&id, r)| (id, r.x * inv, r.y * inv, r.width * inv, r.height * inv))
+        .map(|(&id, r)| (id, r.x, r.y, r.width, r.height))
         .collect();
     let naturals: Vec<(usize, f32, f32)> = images
         .iter()
@@ -597,19 +620,25 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
     let mut margins: HashMap<usize, [f32; 4]> = HashMap::new();
-    collect_used_margins(&root, &mut margins);
+    let mut grid_tracks = HashMap::new();
+    collect_used_geometry(&root, &mut margins, &mut grid_tracks, inv);
     let margin_list: Vec<(usize, f32, f32, f32, f32)> = margins
         .iter()
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
-    Some((
-        rect_list,
+    Some(js::LayoutSnapshot {
+        inline_fragments: geometry.fragments,
+        image_requests: Vec::new(),
+        rects: rect_list,
+        applied_scroll: HashMap::new(),
         naturals,
-        inset_list,
-        margin_list,
-        0.0,
-        content_h * inv,
-    ))
+        insets: inset_list,
+        margins: margin_list,
+        grid_tracks,
+        scroll_y_css: 0.,
+        doc_height_css: content_h * inv,
+        hit_regions: layout::HitRegions::from_layout(&root, inv),
+    })
 }
 
 /// Collect every masked box: its node id, border-box rect (device px), and the resolved
@@ -665,16 +694,22 @@ pub(crate) fn load_bg_source(url: &str, base: &str) -> Option<DecodedImage> {
 
 /// Resolve a [`style::BgLen`] against a box extent (px) and the image's natural extent. `auto`
 /// returns `None` (the caller derives it from the other axis / natural size).
-fn resolve_bg_len(l: style::BgLen, box_extent: f32) -> Option<f32> {
+pub(crate) fn resolve_bg_len(l: style::BgLen, box_extent: f32) -> Option<f32> {
     match l {
         style::BgLen::Auto => None,
         style::BgLen::Px(v) => Some(v),
         style::BgLen::Pct(f) => Some(box_extent * f),
+        style::BgLen::Calc(f, px) => Some(box_extent * f + px),
     }
 }
 
 /// The rendered tile size (px) for a background image in a `box_w`×`box_h` box, per `background-size`.
-fn bg_tile_size(src: &DecodedImage, box_w: u32, box_h: u32, size: style::BgSize) -> (f32, f32) {
+pub(crate) fn bg_tile_size(
+    src: &DecodedImage,
+    box_w: u32,
+    box_h: u32,
+    size: style::BgSize,
+) -> (f32, f32) {
     let (sw, sh) = (src.w.max(1) as f32, src.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
     match size {
@@ -699,9 +734,10 @@ fn bg_tile_size(src: &DecodedImage, box_w: u32, box_h: u32, size: style::BgSize)
 /// The placement offset (px) of the image's top-left within the box for one axis: a percentage
 /// aligns the image's f-point to the box's f-point (`(box - tile) * f`); a length is a direct offset
 /// (negative shifts up/left — how CSS sprites reveal a cell).
-fn bg_offset(pos: style::BgLen, box_extent: f32, tile: f32) -> f32 {
+pub(crate) fn bg_offset(pos: style::BgLen, box_extent: f32, tile: f32) -> f32 {
     match pos {
         style::BgLen::Pct(f) => (box_extent - tile) * f,
+        style::BgLen::Calc(f, px) => (box_extent - tile) * f + px,
         style::BgLen::Px(v) => v,
         style::BgLen::Auto => 0.0,
     }
@@ -994,23 +1030,6 @@ pub(crate) fn collect_canvas_intrinsics(
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .unwrap_or(150.0);
                 out.insert(id, (w.max(1.0), h.max(1.0)));
-            }
-        }
-    }
-}
-
-/// Seed `out` with the intrinsic size of every inline `<svg>` element: its `width`/`height` attrs,
-/// else its `viewBox` width/height, else the spec default 300×150. Layout treats `<svg>` as a
-/// replaced element and uses this for sizing (the same way an `<img>`'s decoded size is used).
-pub(crate) fn collect_svg_intrinsics(
-    doc: &dom::Document,
-    out: &mut HashMap<dom::NodeId, (f32, f32)>,
-) {
-    for i in 0..doc.len() {
-        let id = dom::NodeId(i);
-        if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag.eq_ignore_ascii_case("svg") {
-                out.insert(id, svg::intrinsic_size(e));
             }
         }
     }

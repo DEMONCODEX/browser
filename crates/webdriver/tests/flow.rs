@@ -197,6 +197,28 @@ fn full_webdriver_flow() {
     assert_eq!(st, 200, "exec sync body: {body}");
     assert_eq!(value(&body).as_f64(), Some(2.0), "exec sync: {body}");
 
+    // Nested timers must run while the client is idle. A single tick when the
+    // next command arrives cannot complete both turns.
+    let exec = format!("/session/{sid}/execute/sync");
+    let (st, body) = request(
+        port,
+        "POST",
+        &exec,
+        Some(
+            r#"{"script":"window.done = false; setTimeout(() => setTimeout(() => window.done = true, 75), 75);","args":[]}"#,
+        ),
+    );
+    assert_eq!(st, 200, "{body}");
+    std::thread::sleep(Duration::from_millis(700));
+    let (st, body) = request(
+        port,
+        "POST",
+        &exec,
+        Some(r#"{"script":"return window.done;","args":[]}"#),
+    );
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(value(&body), Json::Bool(true), "{body}");
+
     // Execute Async: callback with a value.
     let async_body = r#"{"script":"var cb = arguments[arguments.length-1]; cb(42);","args":[]}"#;
     let (st, body) = request(
@@ -470,7 +492,20 @@ fn click_navigation_and_get_form_submission_preserve_history() {
                 }
                 headers.push(byte[0]);
             }
-            let page = "<html><title>Destination</title><body>Arrived</body></html>";
+            let page = r#"<html><title>Destination</title><body>
+                <a id="products" href="/products">Our Products</a>
+                <script>
+                window.routes = [];
+                addEventListener('popstate', e => routes.push(e.state.page));
+                addEventListener('hashchange', () => routes.push('hash'));
+                document.getElementById('products').addEventListener('click', e => {
+                    e.preventDefault();
+                    const state = {page:'home'};
+                    history.replaceState(state, '', '/home');
+                    state.page = 'mutated';
+                    history.pushState({page:'products'}, '', '/products');
+                });
+                </script></body></html>"#;
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             let _ = stream.write_all(response.as_bytes());
         }
@@ -486,7 +521,10 @@ fn click_navigation_and_get_form_submission_preserve_history() {
 <input type="checkbox" name="unchecked">
 <select name="language"><option value="fr">French</option><option value="en" selected>English</option></select>
 <button id="submit" name="go" value="yes" style="display:block;width:200px;height:30px">Search</button>
-</form><script>
+</form>
+<div style="width:420px"><a id="wrapped" href="#news">News Releases from Berkshire<br>X</a></div>
+<script>
+document.getElementById('wrapped').addEventListener('click', function(e) {{ e.preventDefault(); window.clickedNews = true; }});
 window.navigationEvents = [];
 window.addEventListener('popstate', function() {{ navigationEvents.push('popstate'); }});
 window.addEventListener('hashchange', function() {{ navigationEvents.push('hashchange'); }});
@@ -530,6 +568,37 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
             .unwrap();
         command("POST", &format!("/element/{handle}/click"), Some("{}"));
     };
+    click("#wrapped");
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return window.clickedNews === true","args":[]}"#)
+        ),
+        Json::Bool(true),
+        "the center of the union falls outside the shorter second line"
+    );
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"var a=document.getElementById('wrapped'), r=a.getClientRects(), b=a.getBoundingClientRect(); return r.length===2 && r[0].width>r[1].width && r[0].top===b.top && r[1].bottom===b.bottom","args":[]}"#
+            )
+        ),
+        Json::Bool(true)
+    );
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"var a=document.getElementById('wrapped'); a.textContent='Short'; return a.getClientRects().length","args":[]}"#
+            )
+        ),
+        Json::Num(1.0),
+        "a synchronous layout should discard obsolete line fragments"
+    );
     click("#cancel");
     assert_eq!(command("GET", "/title", None), Json::Str("Source".into()));
     click("#filter");
@@ -586,6 +655,53 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
     assert_eq!(
         command("GET", "/title", None),
         Json::Str("Destination".into())
+    );
+    click("#products");
+    let base = target.strip_suffix("/destination").unwrap();
+    assert_eq!(
+        command("GET", "/url", None),
+        Json::Str(format!("{base}/products"))
+    );
+    command("POST", "/back", Some("{}"));
+    assert_eq!(
+        command("GET", "/url", None),
+        Json::Str(format!("{base}/home"))
+    );
+    command("POST", "/forward", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"return [location.pathname,history.state.page,routes.join(',')].join('|')","args":[]}"#
+            )
+        ),
+        Json::Str("/products|products|home,products".into())
+    );
+    command("POST", "/back", Some("{}"));
+    // Pushing a new state at the same URL must discard the old forward entry.
+    command(
+        "POST",
+        "/execute/sync",
+        Some(r#"{"script":"history.pushState({page:'new'}, '')","args":[]}"#),
+    );
+    command("POST", "/forward", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return history.state.page + history.length","args":[]}"#)
+        ),
+        Json::Str("new4".into())
+    );
+    command("POST", "/back", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return history.state.page","args":[]}"#)
+        ),
+        Json::Str("home".into())
     );
     command("POST", "/back", Some("{}"));
     assert_eq!(command("GET", "/title", None), Json::Str("Source".into()));

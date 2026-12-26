@@ -51,6 +51,57 @@ pub(crate) enum Combinator {
     SubsequentSibling,
 }
 
+/// Class tests present in a single document cascade. A class write that
+/// changes no test cannot affect selector matching, even on related nodes.
+#[derive(Default)]
+pub struct ClassDependencies {
+    names: std::collections::HashSet<String>,
+    attributes: Vec<AttrSel>,
+}
+
+impl ClassDependencies {
+    pub(crate) fn record(&mut self, selector: &ComplexSelector) {
+        for (_, compound) in &selector.parts {
+            self.names.extend(compound.classes.iter().cloned());
+            self.attributes.extend(
+                compound
+                    .attrs
+                    .iter()
+                    .filter(|a| a.name.eq_ignore_ascii_case("class"))
+                    .cloned(),
+            );
+            for pseudo in &compound.pseudos {
+                if let Pseudo::Has(list)
+                | Pseudo::Not(list)
+                | Pseudo::Is(list)
+                | Pseudo::Where(list) = pseudo
+                {
+                    for nested in list {
+                        self.record(nested);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare the old and new class attribute, including presence, token
+    /// membership, and raw attribute comparisons such as [class$="-active"].
+    pub fn affected(&self, old: Option<&str>, new: &str) -> bool {
+        let before = old.unwrap_or_default();
+        let changed = |from: &str, to: &str| {
+            from.split_whitespace().any(|name| {
+                self.names.contains(name) && !to.split_whitespace().any(|other| other == name)
+            })
+        };
+        changed(before, new)
+            || changed(new, before)
+            || self
+                .attributes
+                .iter()
+                .any(|a| attr_value_matches(old, a) != attr_value_matches(Some(new), a))
+    }
+}
+
 /// One attribute selector `[name OP value FLAG]`.
 #[derive(Debug, Clone)]
 pub(crate) struct AttrSel {
@@ -115,6 +166,7 @@ pub(crate) enum Pseudo {
     /// with `<arg>-`. The argument is stored lowercased.
     Lang(String),
     // Functional
+    Has(Vec<ComplexSelector>),
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
@@ -126,19 +178,20 @@ pub(crate) enum Pseudo {
 
 /// An `An+B` argument for `:nth-*`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct NthArg {
+pub struct NthArg {
     a: i32,
     b: i32,
 }
 
 impl NthArg {
     /// Does a 1-based index `n` satisfy `An+B`? i.e. exists k>=0 with n == a*k + b.
-    fn matches(&self, n: i32) -> bool {
+    pub fn matches(&self, n: i32) -> bool {
         if self.a == 0 {
             return n == self.b;
         }
-        let diff = n - self.b;
-        diff % self.a == 0 && diff / self.a >= 0
+        let diff = i64::from(n) - i64::from(self.b);
+        let a = i64::from(self.a);
+        diff % a == 0 && diff / a >= 0
     }
 }
 
@@ -214,9 +267,63 @@ impl PseudoElement {
     }
 }
 
+/// Negative filter for mandatory selector tests along the current tree path.
+/// A hash collision only sends an extra candidate to the full matcher.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PathFilter([u64; 16]);
+
+fn token(name: &str) -> u16 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(name.as_bytes());
+    (hash.finish() % 1024) as u16
+}
+
+impl PathFilter {
+    fn add(&mut self, name: &str) {
+        let bit = token(name);
+        self.0[usize::from(bit / 64)] |= 1 << (bit % 64);
+    }
+
+    pub(crate) fn include(&mut self, el: &dom::ElementData) {
+        for name in el.classes() {
+            self.add(name);
+        }
+        if let Some(id) = el.id() {
+            self.add(id);
+        }
+        for attr in el.attrs.keys() {
+            if attr.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.add(&attr.to_ascii_lowercase());
+            } else {
+                self.add(attr);
+            }
+        }
+    }
+
+    pub(crate) fn for_node(doc: &dom::Document, node: dom::NodeId) -> Self {
+        let mut filter = Self::default();
+        let mut parent = parent_of(doc, node);
+        while let Some(id) = parent {
+            if let Some(el) = el_of(doc, id) {
+                filter.include(el);
+            }
+            parent = parent_of(doc, id);
+        }
+        filter
+    }
+
+    pub(crate) fn allows(&self, required: &[u16; 3]) -> bool {
+        required
+            .iter()
+            .all(|&bit| bit == u16::MAX || self.0[usize::from(bit / 64)] & (1 << (bit % 64)) != 0)
+    }
+}
+
 /// A compiled selector ready for the index: the parsed [`ComplexSelector`] plus its bucket key.
 #[derive(Debug, Clone)]
 pub(crate) struct Compiled {
+    pub(crate) required: [u16; 3],
     pub(crate) selector: ComplexSelector,
     pub(crate) key: BucketKey,
     pub(crate) specificity: u32,
@@ -278,7 +385,29 @@ pub(crate) fn compile_selector(sel: &str) -> Option<Compiled> {
         BucketKey::Universal
     };
     let pseudo_element = selector.pseudo_element.clone();
+    // The subject is already indexed by class, ID or tag. Attribute names
+    // and direct tests on ancestors prune large tag and universal buckets.
+    // Siblings need not be on this path and functional pseudos can have alternatives.
+    let mut required = [u16::MAX; 3];
+    let mut slots = required.iter_mut();
+    for (comb, part) in &selector.parts {
+        if matches!(comb, Combinator::Child | Combinator::Descendant) {
+            for name in part.classes.iter().chain(&part.ids) {
+                if let Some(slot) = slots.next() {
+                    *slot = token(name);
+                }
+            }
+        } else if *comb != Combinator::Subject {
+            continue;
+        }
+        for attr in &part.attrs {
+            if let Some(slot) = slots.next() {
+                *slot = token(&attr.name.to_ascii_lowercase());
+            }
+        }
+    }
     Some(Compiled {
+        required,
         selector,
         key,
         specificity,
@@ -316,6 +445,13 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
         };
     while i < n {
         let c = chars[i];
+        // Keep escaped combinators and hex terminators inside the compound.
+        if c == '\\' {
+            let start = i;
+            consume_escape(&chars, &mut i)?;
+            cur.extend(&chars[start..i]);
+            continue;
+        }
         if let Some(q) = quote {
             cur.push(c);
             if c == q {
@@ -357,6 +493,9 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
                 }
             }
             '>' | '+' | '~' => {
+                if cur.is_empty() && !matches!(pending_comb, Combinator::Descendant) {
+                    return None;
+                }
                 // Explicit combinator relates the NEXT compound to the previous one. Flush the
                 // current compound first (handles the no-whitespace case `a>b`).
                 flush(&mut cur, &mut pending_comb, &mut parts);
@@ -373,10 +512,10 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
         }
         i += 1;
     }
-    flush(&mut cur, &mut pending_comb, &mut parts);
-    if parts.is_empty() {
+    if cur.is_empty() {
         return None;
     }
+    flush(&mut cur, &mut pending_comb, &mut parts);
     // `parts[i].0` is the combinator BEFORE compound i (linking it to compound i-1) in source
     // order. We want each compound to carry the combinator linking it to its RIGHT neighbor:
     //   right_link[i] = before[i+1]   (and the last compound's right_link = Subject).
@@ -504,31 +643,28 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
 
     while i < n {
         match chars[i] {
-            '.' => {
+            '.' | '#' => {
+                let is_id = chars[i] == '#';
                 i += 1;
-                let start = i;
+                let mut name = String::new();
                 while i < n && is_name_char(chars[i]) {
-                    i += 1;
+                    if chars[i] == '\\' {
+                        name.push(consume_escape(&chars, &mut i)?);
+                    } else {
+                        name.push(chars[i]);
+                        i += 1;
+                    }
                 }
-                let name: String = chars[start..i].iter().collect();
                 if name.is_empty() {
                     return None;
                 }
-                compound.classes.push(name);
-                spec.b += 1;
-            }
-            '#' => {
-                i += 1;
-                let start = i;
-                while i < n && is_name_char(chars[i]) {
-                    i += 1;
+                if is_id {
+                    compound.ids.push(name);
+                    spec.a += 1;
+                } else {
+                    compound.classes.push(name);
+                    spec.b += 1;
                 }
-                let name: String = chars[start..i].iter().collect();
-                if name.is_empty() {
-                    return None;
-                }
-                compound.ids.push(name);
-                spec.a += 1;
             }
             '[' => {
                 // Read up to the matching ']' (no nested brackets in attribute selectors).
@@ -578,6 +714,10 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     let mut depth = 1i32;
                     let mut k = astart;
                     while k < n && depth > 0 {
+                        if chars[k] == '\\' {
+                            consume_escape(&chars, &mut k)?;
+                            continue;
+                        }
                         match chars[k] {
                             '(' => depth += 1,
                             ')' => {
@@ -645,6 +785,10 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     let mut j = astart;
                     let mut quote: Option<char> = None;
                     while j < n && depth > 0 {
+                        if chars[j] == '\\' {
+                            consume_escape(&chars, &mut j)?;
+                            continue;
+                        }
                         let c = chars[j];
                         if let Some(q) = quote {
                             if c == q {
@@ -764,6 +908,38 @@ pub(crate) fn is_css_ident(s: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
 }
 
+/// Consume one escape, including the optional whitespace terminating a hex escape.
+fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    *i += 1;
+    let first = *chars.get(*i)?;
+    if !first.is_ascii_hexdigit() {
+        *i += 1;
+        return match first {
+            '\n' | '\r' | '\x0c' => None,
+            '\0' => Some(char::REPLACEMENT_CHARACTER),
+            c => Some(c),
+        };
+    }
+    let mut code = 0;
+    for _ in 0..6 {
+        let Some(digit) = chars.get(*i).and_then(|c| c.to_digit(16)) else {
+            break;
+        };
+        code = code * 16 + digit;
+        *i += 1;
+    }
+    if chars.get(*i..*i + 2) == Some(&['\r', '\n']) {
+        *i += 2;
+    } else if chars.get(*i).is_some_and(char::is_ascii_whitespace) {
+        *i += 1;
+    }
+    Some(
+        char::from_u32(code)
+            .filter(|&c| c != '\0')
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    )
+}
+
 /// Decode a CSS identifier that may contain escapes (`\61`, `\ `, …). Returns `None` if the input
 /// isn't a valid identifier (contains a raw delimiter, etc.). Used to normalize pseudo-element
 /// names and functional arguments coming from `getComputedStyle`'s string argument.
@@ -774,30 +950,7 @@ pub(crate) fn decode_css_ident(s: &str) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' {
-            // CSS escape: either a hex sequence (1-6 hex digits, optional trailing whitespace) or
-            // a literal escaped character.
-            if i + 1 >= chars.len() {
-                return None; // trailing backslash
-            }
-            let next = chars[i + 1];
-            if next.is_ascii_hexdigit() {
-                let mut hex = String::new();
-                let mut k = i + 1;
-                while k < chars.len() && hex.len() < 6 && chars[k].is_ascii_hexdigit() {
-                    hex.push(chars[k]);
-                    k += 1;
-                }
-                // One optional whitespace terminates the hex escape.
-                if k < chars.len() && chars[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                let cp = u32::from_str_radix(&hex, 16).ok()?;
-                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                i = k;
-            } else {
-                out.push(next);
-                i += 2;
-            }
+            out.push(consume_escape(&chars, &mut i)?);
         } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
             out.push(c);
             i += 1;
@@ -1027,6 +1180,24 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "nth-last-child" => Pseudo::NthLastChild(parse_nth(arg?)?),
         "nth-of-type" => Pseudo::NthOfType(parse_nth(arg?)?),
         "nth-last-of-type" => Pseudo::NthLastOfType(parse_nth(arg?)?),
+        "has" => {
+            let mut list = Vec::new();
+            let mut spec = Spec::default();
+            for piece in split_selector_list(arg?) {
+                if piece.trim().is_empty() {
+                    return None;
+                }
+                // A universal anchor contributes no specificity. The parser supplies
+                // the implicit descendant combinator or consumes an explicit >, +, ~.
+                let relative = parse_complex(&format!("* {piece}"))?;
+                if relative.parts.len() < 2 || invalid_relative(&relative) {
+                    return None;
+                }
+                spec = spec.max_with(unpack_spec(relative.specificity));
+                list.push(relative);
+            }
+            return Some((Pseudo::Has(list), spec));
+        }
         "not" => {
             let list = parse_selector_list(arg?)?;
             let s = list.iter().fold(Spec::default(), |acc, c| {
@@ -1086,7 +1257,13 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
     let mut brk = 0i32;
     let mut par = 0i32;
     let mut quote: Option<char> = None;
-    for c in s.chars() {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            cur.push(c);
+            cur.extend(chars.next());
+            continue;
+        }
         if let Some(q) = quote {
             cur.push(c);
             if c == q {
@@ -1126,7 +1303,7 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
 }
 
 /// Parse an `An+B` micro-syntax (`odd`, `even`, `3`, `2n`, `2n+1`, `-n+3`, `n`).
-pub(crate) fn parse_nth(arg: &str) -> Option<NthArg> {
+pub fn parse_nth(arg: &str) -> Option<NthArg> {
     let s: String = arg
         .trim()
         .to_ascii_lowercase()
@@ -1223,25 +1400,147 @@ pub(crate) fn prev_element_siblings(doc: &dom::Document, id: dom::NodeId) -> Vec
         .collect()
 }
 
+/// Match Element.matches() against the receiver, even outside the document tree.
+/// Validate every group, including those after an earlier match.
+pub fn element_matches(doc: &dom::Document, id: dom::NodeId, selectors: &str) -> Option<bool> {
+    let mut matched = false;
+    for group in split_selector_list(selectors) {
+        let selector = parse_complex(&group)?;
+        if !matched && selector.pseudo_element.is_none() {
+            matched = complex_matches(doc, id, &selector);
+        }
+    }
+    Some(matched)
+}
+
+fn invalid_relative(selector: &ComplexSelector) -> bool {
+    selector.pseudo_element.is_some()
+        || selector.parts.iter().any(|(_, c)| {
+            c.pseudos.iter().any(|p| match p {
+                Pseudo::Has(_) => true,
+                Pseudo::Is(list) | Pseudo::Where(list) | Pseudo::Not(list) => {
+                    list.iter().any(invalid_relative)
+                }
+                _ => false,
+            })
+        })
+}
+
+/// Walk forward from the :has() anchor so no step can match outside its scope.
+/// Parts are stored in reverse source order, with the anchor last.
+fn relative_matches(
+    doc: &dom::Document,
+    anchor: dom::NodeId,
+    parts: &[(Combinator, Compound)],
+) -> bool {
+    let Some(((comb, _), rest)) = parts.split_last() else {
+        return false;
+    };
+    let Some((_, next)) = rest.last() else {
+        return true;
+    };
+    let matches = |id| compound_matches(doc, id, next, None) && relative_matches(doc, id, rest);
+    match comb {
+        Combinator::Child => doc.get(anchor).children.iter().copied().any(matches),
+        Combinator::Descendant => {
+            let mut stack = doc.get(anchor).children.clone();
+            while let Some(id) = stack.pop() {
+                if matches(id) {
+                    return true;
+                }
+                stack.extend(doc.get(id).children.iter().copied());
+            }
+            false
+        }
+        Combinator::NextSibling | Combinator::SubsequentSibling => {
+            let Some(parent) = parent_of(doc, anchor) else {
+                return false;
+            };
+            let mut siblings = doc
+                .get(parent)
+                .children
+                .iter()
+                .copied()
+                .skip_while(|&id| id != anchor)
+                .skip(1)
+                .filter(|&id| el_of(doc, id).is_some());
+            if *comb == Combinator::NextSibling {
+                siblings.next().is_some_and(matches)
+            } else {
+                siblings.any(matches)
+            }
+        }
+        Combinator::Subject => false,
+    }
+}
+
+/// One anchor per :has() expression bounds storage by selector count.
+/// The index owns its compiled selectors throughout a single cascade. Their
+/// addresses identify expressions without retaining results across DOM edits.
+#[derive(Default)]
+pub(crate) struct HasCache {
+    last: std::cell::RefCell<std::collections::HashMap<*const Pseudo, (dom::NodeId, bool)>>,
+}
+
+impl HasCache {
+    fn matches(&self, pseudo: &Pseudo, id: dom::NodeId, evaluate: impl FnOnce() -> bool) -> bool {
+        let key = std::ptr::from_ref(pseudo);
+        if let Some(&(anchor, result)) = self.last.borrow().get(&key) {
+            if anchor == id {
+                return result;
+            }
+        }
+        let result = evaluate();
+        self.last.borrow_mut().insert(key, (id, result));
+        result
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn has_cache_checks_expression_and_anchor_before_reuse() {
+    let cache = HasCache::default();
+    let a = Pseudo::Has(Vec::new());
+    let b = Pseudo::Has(Vec::new());
+    let one = dom::NodeId(1);
+    let two = dom::NodeId(2);
+    assert!(cache.matches(&a, one, || true));
+    assert!(cache.matches(&a, one, || panic!("repeated positive search")));
+    assert!(!cache.matches(&b, one, || false));
+    assert!(!cache.matches(&b, one, || panic!("repeated negative search")));
+    assert!(!cache.matches(&a, two, || false));
+    assert_eq!(cache.last.borrow().len(), 2);
+}
+
 /// Match a full complex selector against node `id` (right-to-left with backtracking).
 pub(crate) fn complex_matches(doc: &dom::Document, id: dom::NodeId, sel: &ComplexSelector) -> bool {
+    match_selector(doc, id, sel, None)
+}
+
+pub(crate) fn match_selector(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    sel: &ComplexSelector,
+    cache: Option<&HasCache>,
+) -> bool {
     // Subject (parts[0]) must match `id`; then recurse leftward.
     if el_of(doc, id).is_none() {
         return false;
     }
-    if !compound_matches(doc, id, &sel.parts[0].1) {
+    if !compound_matches(doc, id, &sel.parts[0].1, cache) {
         return false;
     }
-    match_from(doc, id, &sel.parts, 1)
+    match_from(doc, id, &sel.parts, 1, cache)
 }
 
 /// Match the remaining parts `sel[idx..]` against the tree, given that `sel[idx-1]` matched at
 /// `node`. Each part carries the combinator relating it to the part on its right.
-pub(crate) fn match_from(
+fn match_from(
     doc: &dom::Document,
     node: dom::NodeId,
     parts: &[(Combinator, Compound)],
     idx: usize,
+    cache: Option<&HasCache>,
 ) -> bool {
     if idx >= parts.len() {
         return true;
@@ -1251,8 +1550,8 @@ pub(crate) fn match_from(
         Combinator::Subject => true, // shouldn't happen past index 0
         Combinator::Child => {
             if let Some(p) = parent_of(doc, node) {
-                if el_of(doc, p).is_some() && compound_matches(doc, p, compound) {
-                    return match_from(doc, p, parts, idx + 1);
+                if el_of(doc, p).is_some() && compound_matches(doc, p, compound, cache) {
+                    return match_from(doc, p, parts, idx + 1, cache);
                 }
             }
             false
@@ -1262,8 +1561,8 @@ pub(crate) fn match_from(
             let mut cur = parent_of(doc, node);
             while let Some(a) = cur {
                 if el_of(doc, a).is_some()
-                    && compound_matches(doc, a, compound)
-                    && match_from(doc, a, parts, idx + 1)
+                    && compound_matches(doc, a, compound, cache)
+                    && match_from(doc, a, parts, idx + 1, cache)
                 {
                     return true;
                 }
@@ -1273,15 +1572,17 @@ pub(crate) fn match_from(
         }
         Combinator::NextSibling => {
             if let Some(s) = prev_element_sibling(doc, node) {
-                if compound_matches(doc, s, compound) {
-                    return match_from(doc, s, parts, idx + 1);
+                if compound_matches(doc, s, compound, cache) {
+                    return match_from(doc, s, parts, idx + 1, cache);
                 }
             }
             false
         }
         Combinator::SubsequentSibling => {
             for s in prev_element_siblings(doc, node) {
-                if compound_matches(doc, s, compound) && match_from(doc, s, parts, idx + 1) {
+                if compound_matches(doc, s, compound, cache)
+                    && match_from(doc, s, parts, idx + 1, cache)
+                {
                     return true;
                 }
             }
@@ -1291,7 +1592,12 @@ pub(crate) fn match_from(
 }
 
 /// Does node `id` (which must be an element) match a single compound selector?
-pub(crate) fn compound_matches(doc: &dom::Document, id: dom::NodeId, c: &Compound) -> bool {
+fn compound_matches(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    c: &Compound,
+    cache: Option<&HasCache>,
+) -> bool {
     let Some(el) = el_of(doc, id) else {
         return false;
     };
@@ -1323,7 +1629,7 @@ pub(crate) fn compound_matches(doc: &dom::Document, id: dom::NodeId, c: &Compoun
         }
     }
     for p in &c.pseudos {
-        if !pseudo_matches(doc, id, el, p) {
+        if !pseudo_matches(doc, id, el, p, cache) {
             return false;
         }
     }
@@ -1384,6 +1690,10 @@ pub(crate) fn attr_matches(el: &dom::ElementData, a: &AttrSel) -> bool {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
         .map(|(_, v)| v.as_str());
+    attr_value_matches(actual, a)
+}
+
+fn attr_value_matches(actual: Option<&str>, a: &AttrSel) -> bool {
     let Some(val) = actual else {
         return false;
     };
@@ -1407,11 +1717,12 @@ pub(crate) fn attr_matches(el: &dom::ElementData, a: &AttrSel) -> bool {
 }
 
 /// Match a pseudo-class against an element node.
-pub(crate) fn pseudo_matches(
+fn pseudo_matches(
     doc: &dom::Document,
     id: dom::NodeId,
     el: &dom::ElementData,
     p: &Pseudo,
+    cache: Option<&HasCache>,
 ) -> bool {
     match p {
         Pseudo::Root => el.tag.eq_ignore_ascii_case("html"),
@@ -1487,8 +1798,17 @@ pub(crate) fn pseudo_matches(
                 l == *want || l.starts_with(&format!("{want}-"))
             })
             .unwrap_or(false),
-        Pseudo::Not(list) => !list.iter().any(|s| complex_matches(doc, id, s)),
-        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| complex_matches(doc, id, s)),
+        Pseudo::Has(list) => {
+            let evaluate = || list.iter().any(|s| relative_matches(doc, id, &s.parts));
+            match cache {
+                Some(cache) => cache.matches(p, id, evaluate),
+                None => evaluate(),
+            }
+        }
+        Pseudo::Not(list) => !list.iter().any(|s| match_selector(doc, id, s, cache)),
+        Pseudo::Is(list) | Pseudo::Where(list) => {
+            list.iter().any(|s| match_selector(doc, id, s, cache))
+        }
         Pseudo::NeverMatch => false,
     }
 }
@@ -1607,13 +1927,14 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         // inherit a `:root` author color the way a real `:root` selector would; author rules still
         // override.
         "html { color: {TEXT}; font-size: 16px }
-         body { color: {TEXT}; font-size: 16px }
-         h1 { font-size: 32px; font-weight: bold; display: block; margin: 0.67em 0 }
-         h2 { font-size: 26px; font-weight: bold; display: block; margin: 0.83em 0 }
-         h3 { font-size: 20px; font-weight: bold; display: block; margin: 1em 0 }
-         h4 { font-size: 17px; font-weight: bold; display: block; margin: 1.33em 0 }
-         h5 { font-size: 15px; font-weight: bold; display: block; margin: 1.67em 0 }
-         h6 { font-size: 13px; font-weight: bold; display: block; margin: 2.33em 0 }
+         body { color: {TEXT}; font-size: 16px; margin: 8px }
+         script, style, title { display: none }
+         h1 { font-size: 2em; font-weight: bold; display: block; margin: 0.67em 0 }
+         h2 { font-size: 1.5em; font-weight: bold; display: block; margin: 0.83em 0 }
+         h3 { font-size: 1.17em; font-weight: bold; display: block; margin: 1em 0 }
+         h4 { font-size: 1em; font-weight: bold; display: block; margin: 1.33em 0 }
+         h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
+         h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
          p { display: block; margin: 1em 0 }
          svg { forced-color-adjust: none }
          div { display: block }
@@ -1626,12 +1947,16 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          aside { display: block }
          ul { display: block; margin: 1em 0; padding-left: 40px; list-style-type: disc }
          ol { display: block; margin: 1em 0; padding-left: 40px; list-style-type: decimal }
+         ul ul, ul ol, ol ul, ol ol, menu ul, menu ol { margin-block: 0 }
          li { display: block }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
-         table { display: table }
+         center { display: block; text-align: -webkit-center }
+         table { display: table; border-spacing: 2px }
+         thead, tbody, tfoot, tr { vertical-align: middle }
+         thead > tr, tbody > tr, tfoot > tr { vertical-align: inherit }
          tr { display: table-row }
-         td, th { display: table-cell; padding: 1px }
+         td, th { display: table-cell; padding: 1px; vertical-align: inherit }
          th { font-weight: bold; text-align: center }
          thead { display: table-header-group }
          tbody { display: table-row-group }
@@ -1673,6 +1998,8 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          q::before { content: \"\\201C\" }
          q::after { content: \"\\201D\" }
          input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding: 1px 2px }
+         button { text-align: center }
+         input::placeholder, textarea::placeholder { color: #757575 }
          input[type=submit], input[type=reset], input[type=button], button { background-color: #efefef; padding: 2px 8px }
          input[type=file] { background-color: #efefef; padding: 1px 2px }
          input[type=checkbox], input[type=radio], input[type=range], input[type=color], progress, meter { border: 0; padding: 0; background-color: transparent }

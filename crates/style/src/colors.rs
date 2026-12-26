@@ -51,11 +51,7 @@ pub(crate) fn parse_color(val: &str) -> Option<(u8, u8, u8)> {
 /// Handles `transparent` (→ alpha 0), `#rgba`/`#rrggbbaa` hex alpha, and the `/ alpha` or
 /// 4th-component alpha of `rgba()`/`hsla()`. `currentColor` resolves to `current` (opaque).
 /// Used by gradients and box-shadows where alpha matters. Returns `None` if unrecognized.
-pub(crate) fn parse_rgba_ctx(
-    val: &str,
-    current: (u8, u8, u8),
-    inherited: (u8, u8, u8),
-) -> Option<Rgba> {
+pub fn parse_rgba_ctx(val: &str, current: (u8, u8, u8), inherited: (u8, u8, u8)) -> Option<Rgba> {
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
     match lower.as_str() {
@@ -213,12 +209,25 @@ pub(crate) fn parse_color_function(func: &str, inner: &str) -> Option<(u8, u8, u
             Some(oklab_to_srgb(l, a, b))
         }
         "lab" => {
-            if toks.len() != 3 || main.contains(',') {
+            let mut parts = inner.split('/');
+            let main_part = parts.next()?.trim();
+            let alpha_part = parts.next();
+            if parts.next().is_some() || main_part.contains(',') {
                 return None;
             }
-            let l = parse_lab_lightness(toks[0])?;
-            let a = parse_lab_axis(toks[1])?;
-            let b = parse_lab_axis(toks[2])?;
+            let lab_toks: Vec<&str> = main_part
+                .split_whitespace()
+                .filter(|t| !t.is_empty())
+                .collect();
+            if lab_toks.len() != 3 {
+                return None;
+            }
+            let l = parse_lab_lightness(lab_toks[0])?;
+            let a = parse_lab_axis(lab_toks[1])?;
+            let b = parse_lab_axis(lab_toks[2])?;
+            if let Some(alpha) = alpha_part {
+                parse_lab_alpha(alpha)?;
+            }
             Some(lab_to_srgb(l, a, b))
         }
         _ => None,
@@ -291,6 +300,28 @@ pub(crate) fn parse_lab_axis(tok: &str) -> Option<f32> {
         return p.trim().parse::<f32>().ok().map(|v| v * 1.25);
     }
     t.parse::<f32>().ok()
+}
+
+pub(crate) fn parse_lab_alpha(tok: &str) -> Option<f32> {
+    let t = tok.trim();
+    if t.is_empty() || t.contains(',') || t.split_whitespace().count() != 1 {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    let (num_str, divisor) = match t.strip_suffix('%') {
+        Some(p) => (p, 100.0),
+        None => (t, 1.0),
+    };
+    if num_str.is_empty() || num_str.ends_with('.') || num_str.contains('%') {
+        return None;
+    }
+    let v = num_str.parse::<f32>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some((v / divisor).clamp(0.0, 1.0))
 }
 
 /// CIE Lab (D50: L 0..100, a, b) → sRGB 8-bit using CSS Color 4 D50→D65 Bradford adaptation

@@ -14,6 +14,7 @@ pub struct HostContext(Arc<Mutex<HostData>>);
 
 struct HostData {
     execution: crate::ExecutionControl,
+    spare: Option<crate::session::Spare>,
     shutdown: bool,
     metrics: (u32, u32, f32),
     dark: bool,
@@ -22,16 +23,20 @@ struct HostData {
     selection: Option<(usize, u32, usize, u32)>,
     highlights: Vec<(usize, String)>,
     scroll: Option<f32>,
+    history_position: (usize, usize),
+    history_changes: Option<Vec<(String, bool)>>,
     navigation: Option<(String, bool)>,
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
     font: Option<Arc<fontdue::Font>>,
+    page_measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>,
 }
 
 impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
             execution: crate::ExecutionControl::default(),
+            spare: None,
             shutdown: false,
             metrics: (1200, 780, 2.0),
             dark: false,
@@ -41,9 +46,12 @@ impl Default for HostContext {
             highlights: Vec::new(),
             scroll: None,
             navigation: None,
+            history_position: (0, 1),
+            history_changes: None,
             interaction: (None, None),
             revision: 0,
             font: None,
+            page_measurer: None,
         })))
     }
 }
@@ -60,6 +68,30 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    /// Subscribe to synchronous history edits. Hosts that do not consume them never queue any.
+    pub fn track_history(&self, index: usize, length: usize) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        data.history_position = (index, length);
+        data.history_changes = Some(Vec::new());
+    }
+    pub fn take_history_changes(&self) -> Vec<(String, bool)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history_changes
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Use this document's font selection for synchronous layout. Child
+    /// documents have their own font sets and do not inherit this snapshot.
+    pub fn set_page_measurer(&self, measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        data.page_measurer = measurer;
+        data.revision += 1;
+    }
+
     /// A child document shares browser settings and cancellation, but owns its viewport and outputs.
     pub(crate) fn child_viewport(&self, width: u32, height: u32) -> Self {
         let child = Self::default();
@@ -76,7 +108,34 @@ impl HostContext {
         child
     }
 
-    /// Cancel the current page execution from any thread. A new Session installs a fresh control.
+    /// Current focus shared with this document's script worker.
+    pub fn focus_id(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interaction
+            .1
+    }
+
+    /// Pre-initialize a single-use session without granting it access to the current document.
+    pub fn prepare_navigation(&self) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !data.shutdown
+            && data
+                .spare
+                .as_ref()
+                .is_none_or(|spare| spare.handle.is_finished())
+        {
+            data.spare = crate::session::Spare::prepare();
+        }
+    }
+    pub(crate) fn take_spare(&self) -> Option<crate::session::Spare> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spare
+            .take()
+    }
     pub fn cancel_execution(&self) {
         self.0
             .lock()
@@ -88,6 +147,7 @@ impl HostContext {
     pub fn shutdown_execution(&self) {
         let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
         data.shutdown = true;
+        data.spare.take();
         data.execution.cancel();
     }
     pub(crate) fn new_execution(&self) -> crate::ExecutionControl {
@@ -163,6 +223,22 @@ pub(crate) fn set_pending_scroll(y: f32) {
 pub fn take_pending_navigation() -> Option<(String, bool)> {
     with_data(|d| d.navigation.take())
 }
+/// Let a navigation already requested by a load handler take precedence.
+pub fn queue_document_refresh(url: String) {
+    with_data(|d| {
+        d.navigation.get_or_insert((url, true));
+    });
+}
+pub(crate) fn initial_history_position() -> (usize, usize) {
+    with_data(|d| d.history_position)
+}
+pub(crate) fn record_history_change(url: String, replace: bool) {
+    with_data(|d| {
+        if let Some(changes) = &mut d.history_changes {
+            changes.push((url, replace));
+        }
+    });
+}
 pub(crate) fn set_pending_navigation(url: String, replace: bool) {
     with_data(|d| d.navigation = Some((url, replace)));
 }
@@ -197,19 +273,33 @@ pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
         }
     });
 }
+pub(crate) fn set_script_focus(id: Option<usize>) {
+    let hover = with_data(|d| d.interaction.0);
+    set_interaction_state(hover, id);
+}
+
 pub(crate) fn focused_node() -> Option<usize> {
     with_data(|d| d.interaction.1)
 }
+pub(crate) fn page_measurer() -> Option<Arc<dyn layout::TextMeasurer + Send + Sync>> {
+    with_data(|d| d.page_measurer.clone())
+}
+
 /// Install decoded font bytes used by the host painter for synchronous JS geometry queries.
 pub fn set_font_data(bytes: Vec<u8>) -> bool {
     let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) else {
         return false;
     };
+    set_parsed_font(Arc::new(font));
+    true
+}
+
+/// Share the painter's immutable font for synchronous geometry queries.
+pub fn set_parsed_font(font: Arc<fontdue::Font>) {
     with_data(|d| {
-        d.font = Some(Arc::new(font));
+        d.font = Some(font);
         d.revision += 1;
     });
-    true
 }
 pub(crate) fn font() -> Option<Arc<fontdue::Font>> {
     with_data(|d| d.font.clone())

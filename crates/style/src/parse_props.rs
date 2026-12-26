@@ -146,30 +146,47 @@ pub(crate) fn parse_optional_edges_shorthand(val: &str) -> Option<OptionalEdges>
     }
 }
 
-/// Parse a 1–2 value list into `(first, second)` of `Option<f32>` (used by inset-block/inline);
-/// a single value applies to both sides.
-pub(crate) fn parse_pair(val: &str) -> Option<(Option<f32>, Option<f32>)> {
-    let parts: Vec<&str> = val.split_whitespace().collect();
-    match parts.len() {
-        1 => {
-            let a = parse_length(parts[0]);
-            Some((a, a))
-        }
-        n if n >= 2 => Some((parse_length(parts[0]), parse_length(parts[1]))),
-        _ => None,
+/// Keep percentage padding separate until layout knows the containing width.
+/// Expand shorthands before committing so one invalid side rejects the rule.
+pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
+    let parts = tokenize_paren_aware(val);
+    let sides: &[usize] = match prop {
+        "padding" => &[0, 1, 2, 3],
+        "padding-block" => &[0, 2],
+        "padding-inline" => &[3, 1],
+        "padding-top" | "padding-block-start" => &[0],
+        "padding-right" | "padding-inline-end" => &[1],
+        "padding-bottom" | "padding-block-end" => &[2],
+        "padding-left" | "padding-inline-start" => &[3],
+        _ => return,
+    };
+    if parts.is_empty() || parts.len() > sides.len() {
+        return;
     }
-}
-
-/// Like [`parse_pair`] but for padding/margin edges (`auto`/`none` → 0), returning concrete f32.
-pub(crate) fn parse_edge_pair(val: &str) -> Option<(f32, f32)> {
-    let parts: Vec<f32> = val
-        .split_whitespace()
-        .map(|t| parse_edge_length(t, 16.0).unwrap_or(0.0))
-        .collect();
-    match parts.len() {
-        1 => Some((parts[0], parts[0])),
-        n if n >= 2 => Some((parts[0], parts[1])),
-        _ => None,
+    let mut values = [(0., 0.); 4];
+    for (i, part) in parts.iter().enumerate() {
+        values[i] = if let Some(p) = parse_percent(part).filter(|p| p.is_finite() && *p >= 0.) {
+            (0., p / 100.)
+        } else if let Some(px) = parse_length_fs(part, style.font_size).filter(|n| *n >= 0.) {
+            (px, 0.)
+        } else {
+            return;
+        };
+    }
+    let px = &mut style.padding;
+    let pct = &mut style.padding_pct;
+    for (i, side) in sides.iter().enumerate() {
+        let value = values[if i == 3 && parts.len() == 3 {
+            1
+        } else {
+            i % parts.len()
+        }];
+        match side {
+            0 => (px.top, pct.top) = value,
+            1 => (px.right, pct.right) = value,
+            2 => (px.bottom, pct.bottom) = value,
+            _ => (px.left, pct.left) = value,
+        }
     }
 }
 
@@ -374,8 +391,10 @@ pub(crate) fn parse_mask(val: &str) -> Option<MaskImage> {
     Some(MaskImage { url, size })
 }
 
-/// The image-related parts pulled from a `background` shorthand value.
+/// A validated single background layer. Omitted components take their initial values.
 pub(crate) struct BgShorthand {
+    pub color: Option<String>,
+    pub gradient: Option<Gradient>,
     pub url: Option<String>,
     pub repeat: BgRepeat,
     pub size: BgSize,
@@ -386,6 +405,9 @@ pub(crate) struct BgShorthand {
 /// length (em/rem approximated at 16px). Returns `None` for anything else.
 fn parse_bg_len(tok: &str) -> Option<BgLen> {
     let t = tok.trim().to_ascii_lowercase();
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(&t, 16.) {
+        return Some(BgLen::Calc(pct / 100., px));
+    }
     if t == "auto" {
         return Some(BgLen::Auto);
     }
@@ -411,53 +433,164 @@ fn parse_bg_len(tok: &str) -> Option<BgLen> {
     None
 }
 
-/// Parse the image layer out of a `background` shorthand: `url(...)`, `repeat`, the `/ <size>` part,
-/// and a `<position>`. Color and `attachment`/`origin`/`clip` tokens are ignored here (color is
-/// handled separately by the caller). Best-effort — the shorthand grammar is loose.
-pub(crate) fn parse_background_shorthand(val: &str) -> BgShorthand {
-    let url = extract_css_url(val);
-    // Drop the `url(...)` token so its contents don't pollute position/repeat scanning.
-    let without_url = match (val.to_ascii_lowercase().find("url("), val.find(')')) {
-        (Some(s), Some(e)) if e > s => format!("{}{}", &val[..s], &val[e + 1..]),
-        _ => val.to_string(),
-    };
-    // `position / size`.
-    let (pos_part, size_part) = match without_url.split_once('/') {
-        Some((a, b)) => (a.to_string(), b.to_string()),
-        None => (without_url.clone(), String::new()),
-    };
-    let lower = pos_part.to_ascii_lowercase();
-    let repeat = if lower.contains("no-repeat") {
-        BgRepeat::NoRepeat
-    } else if lower.contains("repeat-x") {
-        BgRepeat::RepeatX
-    } else if lower.contains("repeat-y") {
-        BgRepeat::RepeatY
-    } else {
-        BgRepeat::Repeat
-    };
-    let size = if size_part.trim().is_empty() {
-        BgSize::Auto
-    } else {
-        parse_bg_size(&size_part)
-    };
-    // Position: keep only position-ish tokens (keywords / percentages / lengths).
-    let pos_str: String = pos_part
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| {
-            matches!(t.as_str(), "left" | "right" | "top" | "bottom" | "center")
-                || parse_bg_len(t).is_some()
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let position = parse_bg_position(&pos_str);
-    BgShorthand {
-        url,
-        repeat,
-        size,
-        position,
+/// Validate each layer before committing any shorthand resets.
+/// Keep slashes inside functions (URLs and alpha channels) intact.
+pub(crate) fn parse_background_shorthand(
+    val: &str,
+    current: (u8, u8, u8),
+    inherited: (u8, u8, u8),
+) -> Option<BgShorthand> {
+    // Preserve a foreground gradient over one URL. For other stacks
+    // keep the preferred image and the final layer's background color.
+    let mut layers = Vec::new();
+    let mut depth = 0;
+    let mut spaced = String::new();
+    for c in val.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                let layer = parse_background_layer(&spaced, current, inherited)?;
+                if layer.color.is_some() {
+                    return None;
+                }
+                layers.push(layer);
+                spaced.clear();
+                continue;
+            }
+            '/' if depth == 0 => {
+                spaced.push_str(" / ");
+                continue;
+            }
+            _ => {}
+        }
+        spaced.push(c);
     }
+    if depth != 0 {
+        return None;
+    }
+    let mut last = parse_background_layer(&spaced, current, inherited)?;
+    if layers.is_empty() {
+        return Some(last);
+    }
+    if layers.len() == 1 && last.url.is_some() && layers[0].gradient.is_some() {
+        last.gradient = layers[0].gradient.take();
+        return Some(last);
+    }
+    let color = last.color.take();
+    layers.push(last);
+    let mut selected = layers
+        .into_iter()
+        .rev()
+        .max_by_key(|l| (l.url.is_some(), l.gradient.is_some()))?;
+    selected.color = color;
+    Some(selected)
+}
+
+fn parse_background_layer(
+    spaced: &str,
+    current: (u8, u8, u8),
+    inherited: (u8, u8, u8),
+) -> Option<BgShorthand> {
+    if spaced.trim().is_empty() {
+        return None;
+    }
+    let mut color = None;
+    let mut url = None;
+    let mut gradient = None;
+    let mut image_seen = false;
+    let mut repeat = None;
+    let mut position = Vec::new();
+    let mut size = None;
+    let mut attachment = false;
+    let mut boxes = 0;
+    let mut tokens = tokenize_paren_aware(spaced).into_iter().peekable();
+    let mut in_position = false;
+    while let Some(token) = tokens.next() {
+        let lower = token.to_ascii_lowercase();
+        let after_position = in_position;
+        in_position = false;
+        match lower.as_str() {
+            "none" if !image_seen => image_seen = true,
+            "repeat" | "repeat-x" | "repeat-y" | "no-repeat" if repeat.is_none() => {
+                let mut value = lower;
+                if matches!(value.as_str(), "repeat" | "no-repeat")
+                    && tokens.peek().is_some_and(|t| {
+                        t.eq_ignore_ascii_case("repeat") || t.eq_ignore_ascii_case("no-repeat")
+                    })
+                {
+                    value.push(' ');
+                    value.push_str(&tokens.next()?);
+                }
+                repeat = Some(parse_bg_repeat(&value));
+            }
+            "scroll" | "fixed" | "local" if !attachment => attachment = true,
+            "border-box" | "padding-box" | "content-box" if boxes < 2 => boxes += 1,
+            "/" if after_position && size.is_none() => {
+                let mut value = tokens.next()?.to_ascii_lowercase();
+                if !matches!(value.as_str(), "cover" | "contain") {
+                    let valid_size = |v: &str| match parse_bg_len(v) {
+                        Some(BgLen::Calc(_, _)) => true,
+                        Some(BgLen::Auto) => true,
+                        Some(BgLen::Pct(n) | BgLen::Px(n)) => n >= 0.0,
+                        None => false,
+                    };
+                    if !valid_size(&value) {
+                        return None;
+                    }
+                    if tokens.peek().is_some_and(|t| valid_size(t)) {
+                        value.push(' ');
+                        value.push_str(&tokens.next()?);
+                    }
+                }
+                size = Some(parse_bg_size(&value));
+            }
+            "inherit" | "auto" => return None,
+            t if matches!(t, "left" | "right" | "center" | "top" | "bottom")
+                || parse_bg_len(t).is_some() =>
+            {
+                if !after_position && !position.is_empty() {
+                    return None;
+                }
+                position.push(lower);
+                in_position = true;
+            }
+            _ if !image_seen && lower.starts_with("url(") && lower.ends_with(')') => {
+                url = Some(extract_css_url(&token)?);
+                image_seen = true;
+            }
+            _ if color.is_none() && parse_rgba_ctx(&token, current, inherited).is_some() => {
+                color = Some(token)
+            }
+            _ if !image_seen => {
+                gradient = Some(parse_gradient(&token, current, inherited)?);
+                image_seen = true;
+            }
+            _ => return None,
+        }
+    }
+    match position.as_slice() {
+        [] | [_] => {}
+        [a, b] => {
+            let horizontal = |v: &str| matches!(v, "left" | "right" | "center");
+            let vertical = |v: &str| matches!(v, "top" | "bottom" | "center");
+            let xy = (horizontal(a) || parse_bg_len(a).is_some())
+                && (vertical(b) || parse_bg_len(b).is_some());
+            let yx = vertical(a) && horizontal(b);
+            if !xy && !yx {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(BgShorthand {
+        color,
+        url,
+        gradient,
+        repeat: repeat.unwrap_or(BgRepeat::Repeat),
+        size: size.unwrap_or(BgSize::Auto),
+        position: parse_bg_position(&position.join(" ")),
+    })
 }
 
 /// Parse `background-size`: `cover` / `contain` / `auto`, or one–two components (px / percentage /
@@ -525,7 +658,8 @@ pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
             _ => parse_bg_len(t),
         }
     };
-    let toks: Vec<&str> = v.split_whitespace().collect();
+    let parts = tokenize_paren_aware(&v);
+    let toks: Vec<&str> = parts.iter().map(String::as_str).collect();
     match toks.as_slice() {
         [a] => {
             // A vertical keyword alone centers x; anything else sets x and centers y.
@@ -545,6 +679,22 @@ pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
         }
         _ => (zero, zero),
     }
+}
+
+fn percentage_ellipse(prelude: &str) -> Option<([f32; 2], [f32; 2])> {
+    let mut words = prelude.split_ascii_whitespace().peekable();
+    words.next_if_eq(&"ellipse");
+    let fraction = |s: &str| parse_percent(s).map(|p| p / 100.);
+    let radii = [fraction(words.next()?)?, fraction(words.next()?)?];
+    if radii.iter().any(|&r| r <= 0.) {
+        return None;
+    }
+    let center = match words.next() {
+        None => [0.5, 0.5],
+        Some("at") => [fraction(words.next()?)?, fraction(words.next()?)?],
+        _ => return None,
+    };
+    words.next().is_none().then_some((radii, center))
 }
 
 /// Parse a `linear-gradient(...)` / `radial-gradient(...)` (incl. `repeating-*`) value into a
@@ -578,9 +728,11 @@ pub(crate) fn parse_gradient(
     // rather than a color stop. Detect by checking whether it parses as a color stop.
     let mut angle_deg = 180.0_f32; // default: to bottom
     let first_lower = parts[0].to_ascii_lowercase();
+    let ellipse = percentage_ellipse(&first_lower);
     let first_is_prelude = if is_radial {
         // Radial prelude starts with a shape/size keyword or `at`.
-        first_lower.starts_with("at ")
+        ellipse.is_some()
+            || first_lower.starts_with("at ")
             || first_lower.contains(" at ")
             || first_lower.starts_with("circle")
             || first_lower.starts_with("ellipse")
@@ -653,7 +805,7 @@ pub(crate) fn parse_gradient(
     }
 
     if is_radial {
-        Some(Gradient::Radial { stops })
+        Some(Gradient::Radial { stops, ellipse })
     } else {
         Some(Gradient::Linear { angle_deg, stops })
     }
@@ -821,21 +973,39 @@ pub(crate) fn tokenize_paren_aware(s: &str) -> Vec<String> {
 /// Parse a `transform` value (a space-separated list of functions) into a composed 2D affine
 /// `[a b c d e f]` (column-major-ish: x'=a*x+c*y+e, y'=b*x+d*y+f). Supported: `translate`,
 /// `translateX`/`Y`, `scale`/`X`/`Y`, `rotate`, `matrix`. `skewX`/`skewY` are best-effort
-/// (applied as shear); unknown functions are skipped. Percentages in `translate` are left as 0
-/// here and resolved at paint time against the box size — see [`transform_translate_pct`].
+/// (applied as shear); unknown functions are skipped. Keep percentage translations symbolic
+/// until layout supplies the reference box. Each axis can contribute to both output axes.
 /// Returns `None` if no function parsed (so the caller leaves transform unset).
-pub(crate) fn parse_transform(val: &str) -> Option<[f32; 6]> {
+pub(crate) fn parse_transform(val: &str) -> Option<([f32; 6], [f32; 4])> {
     let v = val.trim();
     if v.is_empty() || v.eq_ignore_ascii_case("none") {
         return None;
     }
     let mut m = IDENTITY;
+    let mut percent = [0.; 4];
     let mut any = false;
     for (name, args) in transform_functions(v) {
-        let nums: Vec<f32> = split_top_commas(&args)
-            .iter()
-            .filter_map(|a| transform_arg(a))
-            .collect();
+        let parts = split_top_commas(&args);
+        // As with the px translation in mat_mul, the functions to the left
+        // determine the direction and scale of each new translation.
+        let fraction = |index: usize| {
+            parts
+                .get(index)
+                .and_then(|a| a.trim().strip_suffix('%')?.parse::<f32>().ok())
+                .unwrap_or(0.)
+                / 100.
+        };
+        if matches!(name.as_str(), "translate" | "translatex") {
+            let x = fraction(0);
+            percent[0] += m[0] * x;
+            percent[1] += m[1] * x;
+        }
+        if matches!(name.as_str(), "translate" | "translatey") {
+            let y = fraction(usize::from(name == "translate"));
+            percent[2] += m[2] * y;
+            percent[3] += m[3] * y;
+        }
+        let nums: Vec<f32> = parts.iter().filter_map(|a| transform_arg(a)).collect();
         let t = match name.as_str() {
             "translate" => {
                 let x = nums.first().copied().unwrap_or(0.0);
@@ -905,7 +1075,7 @@ pub(crate) fn parse_transform(val: &str) -> Option<[f32; 6]> {
         any = true;
     }
     if any {
-        Some(m)
+        Some((m, percent))
     } else {
         None
     }
@@ -929,11 +1099,11 @@ pub(crate) fn mat_mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
 }
 
 /// Parse a `transform` argument to px/number (`deg`/etc. handled by callers; `%` → left as 0,
-/// since the real basis is the box size, resolved at paint).
+/// since its contribution is stored separately until layout).
 pub(crate) fn transform_arg(a: &str) -> Option<f32> {
     let t = a.trim();
     if t.ends_with('%') {
-        return Some(0.0); // percentage translate resolved at paint time (approx: ignore here)
+        return Some(0.0);
     }
     parse_length(t).or_else(|| t.parse::<f32>().ok())
 }
