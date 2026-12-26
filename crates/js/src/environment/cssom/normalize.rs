@@ -174,7 +174,10 @@ fn normalize_lab_functions(v: &str) -> String {
         }
         let at_ident = i == 0
             || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
-        if at_ident && v.get(i..i + 4).is_some_and(|s| s.eq_ignore_ascii_case("lab(")) {
+        if at_ident
+            && v.get(i..i + 4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("lab("))
+        {
             let mut depth = 1usize;
             let mut j = i + 4;
             while j < bytes.len() && depth > 0 {

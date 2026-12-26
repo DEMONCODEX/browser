@@ -44,10 +44,7 @@ fn color(v: &str) -> bool {
             if f == "lab" {
                 return super::normalize::normalize_lab_color(v).is_some();
             }
-            one(
-                "rgb rgba hsl hsla hwb lch oklab oklch color",
-                f,
-            )
+            one("rgb rgba hsl hsla hwb lch oklab oklch color", f)
         })
 }
 fn align(name: &str, v: &str) -> bool {

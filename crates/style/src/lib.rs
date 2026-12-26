@@ -1601,9 +1601,18 @@ mod tests {
         assert_eq!(parse_color("lab(0 0 0 / 1)"), Some((0, 0, 0)));
         assert_eq!(parse_color("lab(100 0 0 / 100%)"), Some((255, 255, 255)));
         let (r, g, b) = parse_color("lab(50 40 30 / 0.5)").unwrap();
-        assert!(r > g && r > b, "expected warm red-ish Lab color, got {r},{g},{b}");
-        assert_eq!(parse_color("lab(50 0 0 / none)"), parse_color("lab(50 0 0)"));
-        assert_eq!(parse_color("lab(50 0 0 / 50%)"), parse_color("lab(50 0 0 / 0.5)"));
+        assert!(
+            r > g && r > b,
+            "expected warm red-ish Lab color, got {r},{g},{b}"
+        );
+        assert_eq!(
+            parse_color("lab(50 0 0 / none)"),
+            parse_color("lab(50 0 0)")
+        );
+        assert_eq!(
+            parse_color("lab(50 0 0 / 50%)"),
+            parse_color("lab(50 0 0 / 0.5)")
+        );
         assert_eq!(parse_color("lab(0, 0, 0)"), None);
         assert_eq!(parse_color("lab(50 0 0 / garbage)"), None);
         assert_eq!(parse_color("lab(50 0 0 / 0.5 / 1)"), None);
